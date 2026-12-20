@@ -6,20 +6,29 @@ Native Rust. Clean-room implementation inspired by [Universal Minecraft Tool](ht
 
 ## Status
 
-Early development. Complete so far (see [PLAN.md](PLAN.md) for the full roadmap and progress ledger):
+Pre-release. Check [the roadmap](PLAN.md#9-milestone-order--rough-sizes--roadmap) or run `omt roadmap --next` for open work. Use disposable copies when testing edits or conversions. Keep a separate backup until you have opened the result in the target game.
 
 - **NBT** — big/little-endian codec, SNBT parser + serializer, undo/redo edit engine, format-preserving safe saves with automatic backups
-- **World I/O** — Bedrock (LevelDB, byte-exact subchunk/data3D codecs) and Java (Anvil regions, level.dat, playerdata). Reads **every era** for viewing: Java Beta McRegion (`.mcr`), Anvil 1.2–1.12 numeric blocks, 1.13–1.17 palettes (incl. pre-1.16 spanning bit-packing) and 1.18+; Bedrock pre-1.0 `LegacyTerrain`, numeric sub-chunks v0–v7, palette v1/v8/v9 and pre-1.18 `Data2D` biomes
-- **Converter** — Java⇄Bedrock both directions for chunks (blocks, 3D biomes, heightmaps, block entities) and item stacks, with explicit loss reporting; Bedrock→Java also writes Java entity regions (`entities/r.x.z.mca`). Block-*state* mappings stay registry-blocked for now: names pass through, unmapped properties are dropped and reported, never guessed.
-- **Apps** — `omt` CLI (`inspect`/`nbt`/`chunks`/`chunk`/`ldb`/`convert`/`prune`/`render`) and an Iced GUI
-- **GUI** — Minecraft-styled modern shell (side rail + top bar, 5 themes, Pixelarticons UI icons, block / landscape art generated in code by `omt-art`), world library with search syntax + facet filters + favorites + custom covers, launcher-aware world detection (Java/Prism/MultiMC/Modrinth, mcpelauncher incl. per-profile data dirs, BedrockOnLinux Proton prefixes, Windows GDK/UWP)
-- **Map Viewer** — read-only, in place: Classic/Shaded (movable sun)/Topographic/Heightmap/Night/Biomes styles applied instantly, underground (caves) mode, slicer, grids, slime chunks, spawn/players/entities/bookmarks, PNG export, block/chunk/region **rulers**, a **distance measure** (left-drag), a **textured** close-up view and a **3D view** (GPU terrain up to 4000 blocks via wgpu, or real textured blocks: 4× MSAA, mipmapped textures, native-resolution rendering with a Render quality setting and an adjustable Block distance); game-style 3D controls: Normal or Spectator movement (fly through blocks), Drag or Mouse-look controls (click to capture, Esc releases), W A S D / Space / Shift / Ctrl. Compact uNmINeD-style chrome: a container nav (2D/3D, dimension, map style, go-to with spawn/player jumps, a Tools menu for the other tools, PNG export), a Photoshop-style tool rail with quick toggles, and a collapsible tabbed side panel (View · Style · Layers · Find · Export). Keyboard: arrows pan (Shift 1 block, Ctrl 256), `+`/`−` zoom, `*` resets, Ctrl+G cycles the chunk grid. uNmINeD-parity side panel (15 tabs): **Level info**, **Chunk inspector** (click-select; Java region file + SNBT, Bedrock records), **Server players** (all `playerdata` / `player_server_*`, names from usercache or `player_names.txt`), **Biomes / Blocks / Entities** lists, **Block filters** (presets + custom patterns), **Stylesheet** (biome tints, custom block colors, water visibility, unknown blocks), **Highlighters** (block / biome finders with Y range, inhabited time), sunlight **cast shadows**, slicer hide above/below, **Image export** (any area, 1:16…4:1, streamed) and **Web map export** (tile pyramid + standalone page, incremental), **saved map settings**, and a **CPU cores** picker for the renderer.
-- **World Editor (alpha / experimental)** — select a box on the map: fill, replace, clear, analyze, copy/paste with rotate/flip, biome painting, entity listing/removal, click-to-select in 3D, export/import `.mcstructure` and Java structure `.nbt`, 3D preview of the selection, with undo — on a safe workspace copy, both editions
+- **World I/O** — Bedrock (LevelDB, byte-exact subchunk/data3D codecs) and Java (Anvil regions including LZ4, level.dat, playerdata). Legacy viewing includes Java Beta McRegion (`.mcr`), Anvil 1.2–1.12 numeric blocks, 1.13–1.17 palettes (incl. pre-1.16 spanning bit-packing) and 1.18+; Bedrock pre-1.0 `LegacyTerrain`, numeric sub-chunks v0–v7, palette v1/v8/v9 and pre-1.18 `Data2D` biomes
+- **Converter** — Java ⇄ Bedrock whole worlds and individual chunks, registry-driven block states, secondary water layers, biomes, actors, double chests, signs, item components, game rules, weather and clocks. Review the loss report for unsupported data. Conversions can be lossy even when every chunk succeeds.
+- **World containers** — Java ZIPs, Bedrock `.mcworld` and `.mctemplate`, or world folders. Read-only archive views use private temporary copies. Settings lists inactive workspaces left by an interruption. Recovery covers changes already written to the workspace.
+- **Desktop** — tabbed workspaces, optional custom window controls, saved preferences and 15 Minecraft-inspired palettes including Creeper, Ender Dragon, Aether, Deep Dark and Cherry Grove. The library supports launcher detection, favorites, custom covers and filters.
+- **Map Viewer** — pan, zoom and inspect in 2D, isometric or 3D. Locate regions, jump to players or spawn, filter blocks and biomes, slice terrain and measure distances. Export a PNG, JPEG, WebP or standalone HTML map with incremental tiles. Web exports exclude players by default. Updating an existing OMT web map replaces the old map, including tiles outside the new area.
+- **World Editor (experimental)** — fill, replace and clear with box, walls, shell, frame, cylinder, tube, ellipsoid, hollow ellipsoid and dome masks. Analyze a selection, paint biomes, rotate or flip a clipboard, preview structures and undo/redo edits in a workspace. Structure transfer has limits for attached inventories and secondary fluids.
 - **Real textures** — read from the Minecraft you already have installed (`.brarchive` packs of BedrockOnLinux / mcpelauncher / Windows); OMT never ships Mojang's assets (an optional in-app download fetches Mojang's official `bedrock-samples` into your cache)
+- **Extensions** — browse the [offline catalog](CATALOG.md), enable bundled Lua tools or build a native plugin. Packages run with your user permissions.
+
+### Console save inspection
+
+Open a New Nintendo 3DS world folder containing `level.dat` and `db/cdb` or `db/vdb`. For Wii U, open a folder containing `savegame.wii` or pass the file to the CLI. The read-only view shows available metadata, indexed chunk coordinates and a coverage plot. Terrain decoding, writing and conversion are unavailable. These paths have synthetic tests only. The 3DS reader follows the [index layout](https://github.com/MC3DS-Save-Research/3DS-Chunker/blob/main/mc3ds/minecraft3ds.h) and [save research](https://github.com/MC3DS-Save-Research/MC3DS-Save-Analysis). Wii U support uses the [legacy file index](https://team-lodestone.github.io/Legacy-Docs/Saves/) and [LibLCE format reference](https://github.com/DexrnZacAttack/LibLCE/blob/main/src/save/SaveFile.cpp).
+
+### Optional integrations
+
+The player list can look up a selected Java UUID via the [Mojang session service](https://minecraft.wiki/w/Mojang_API). Lookups are manual, throttled and cached for 24 hours. You can also set names locally. [Discord Rich Presence](https://discord.com/developers/docs/rich-presence/overview) is off by default. Enter your own public application ID under Settings to share the active tool with Discord Desktop. Clear it to turn sharing off. Never enter an account token or application secret.
 
 ## Build
 
-Requires Rust 1.88+.
+Use a current stable Rust toolchain and a C compiler for the vendored Lua runtime. See [desktop packaging](packaging/README.md) for Linux, Windows and macOS builds.
 
 ```sh
 cargo build --workspace
@@ -38,8 +47,13 @@ cargo run --release -p omt-gui -- --app editor <world> # World Editor
 ## CLI examples
 
 ```sh
-# Inspect a world (either edition)
-omt inspect <world-folder>
+omt roadmap --next --json
+omt extensions --export packages
+omt inspect world.mcworld --json
+omt chunks savegame.wii --dim 1
+omt render java.zip --bounds=-8,-8,7,7 --out spawn.png
+omt convert world java.zip converted.mcworld --to bedrock --losses 20
+omt verify converted.mcworld
 
 # Decode everything in a world and report problems (run after editing)
 omt verify <world-folder>
@@ -51,8 +65,24 @@ omt convert chunks --java <java-world> --bedrock <bedrock-copy> [--dim nether] [
 omt convert chunks --to-java --bedrock <bedrock-world> --java <new-or-existing-folder> [--dry-run]
 
 # Convert one item stack (SNBT on stdin/argument; losses go to stderr)
-omt convert item-stack --to-bedrock '{id: "minecraft:diamond_sword", Count: 1b, tag: {…}}'
+omt convert item-stack --to-bedrock '{id: "minecraft:diamond_sword", count: 1}'
 omt convert item-stack --to-java '{Name: "minecraft:apple", Count: 3b}'
+```
+
+### Script a build
+
+`omt edit` counts blocks with no operation selected. Give both corners as inclusive
+X,Y,Z block coordinates. Use a block ID and an optional shape to preview
+a change. Supply `--out` to save a new world. Missing chunks are skipped.
+Use `--only-air` to protect existing builds or `--replace stone` to target
+a particular block. Use `--block air` to clear blocks.
+
+```sh
+omt edit world --from=-8,80,-8 --to=8,88,8 --json
+omt edit world --from=-8,80,-8 --to=8,88,8 --shape dome --block glass --only-air
+omt edit world --from=-8,80,-8 --to=8,88,8 --shape dome --block glass --only-air --out dome-world
+omt edit dome-world --from=-8,80,-8 --to=8,88,8 --export dome.nbt
+omt edit another-world --from=32,76,32 --paste dome.nbt --skip-air --out pasted-world
 ```
 
 ## Acknowledgements

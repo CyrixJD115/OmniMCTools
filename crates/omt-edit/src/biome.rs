@@ -29,12 +29,18 @@ pub fn bedrock_biome_id(name: &str) -> Option<i32> {
 /// Paint `biome` inside `sel`. Returns cells (Java) / blocks (Bedrock)
 /// changed in `Report::changed`.
 pub fn paint(w: &EditWorld, dim: u8, sel: Sel, biome: &str, cancel: &(dyn Fn() -> bool + Sync)) -> Result<(Report, Undo)> {
+    crate::check_dimension(dim)?;
     let (lo, hi) = crate::y_range(dim);
     let sel = sel.clamp_y(lo, hi);
+    sel.validate()?;
+    let biome = biome.trim();
+    if crate::Matcher::try_parse(biome).is_err() || biome.contains('[') {
+        return Err(EditError::Other("enter a biome ID like minecraft:plains".into()));
+    }
     match w {
         EditWorld::Java(j) => {
             let name = norm(biome);
-            crate::java::for_chunks(j, dim, sel, false, cancel, &mut |t, cx, cz| Ok((paint_java_chunk(t, cx, cz, sel, &name), 0)))
+            crate::java::for_chunks(j, dim, sel, false, cancel, &mut |t, cx, cz| Ok((paint_java_chunk(t, cx, cz, sel, &name)?, 0)))
         }
         EditWorld::Bedrock(b) => {
             let id = bedrock_biome_id(biome).ok_or_else(|| EditError::Other(format!("unknown biome {biome}")))?;
@@ -44,23 +50,33 @@ pub fn paint(w: &EditWorld, dim: u8, sel: Sel, biome: &str, cancel: &(dyn Fn() -
 }
 
 /// Paint the Java biome cells of one chunk compound.
-pub fn paint_java_chunk(chunk: &mut Tag, cx: i32, cz: i32, sel: Sel, biome: &str) -> u64 {
-    let Some(Tag::List(sections)) = chunk.get_mut("sections") else { return 0 };
+pub fn paint_java_chunk(chunk: &mut Tag, cx: i32, cz: i32, sel: Sel, biome: &str) -> Result<u64> {
+    let Some(Tag::List(sections)) = chunk.get_mut("sections") else { return Err(EditError::Corrupt("missing Java section list".into())) };
     let mut changed = 0;
     for sec in sections.iter_mut() {
-        let Some(sy) = sec.get("Y").and_then(Tag::as_i64).map(|v| v as i32) else { continue };
+        let Some(sy) = sec.get("Y").and_then(Tag::as_i64).and_then(|y| i8::try_from(y).ok()).map(i32::from) else { return Err(EditError::Corrupt("bad section Y".into())) };
         let (y0, y1) = (sel.min[1].max(sy * 16), sel.max[1].min(sy * 16 + 15));
         if y0 > y1 {
             continue;
         }
-        let b = sec.get("biomes");
-        let mut palette: Vec<String> = b.and_then(|b| b.get("palette")).and_then(Tag::as_list).map(|l| l.iter().filter_map(|t| t.as_str().map(str::to_string)).collect()).unwrap_or_default();
-        if palette.is_empty() {
-            palette.push("minecraft:plains".into());
-        }
-        let mut cells = match b.and_then(|b| b.get("data")) {
-            Some(Tag::LongArray(d)) if palette.len() > 1 => unpack_java_biome_cells(d, palette.len()),
-            _ => vec![0; 64],
+        let Some(b) = sec.get("biomes") else { continue };
+        let invalid = || EditError::Corrupt("invalid Java section biome data".into());
+        let mut palette = b.get("palette").and_then(Tag::as_list).filter(|l| (1..=64).contains(&l.len()))
+            .ok_or_else(invalid)?.iter().map(|t| t.as_str().map(str::to_string))
+            .collect::<Option<Vec<_>>>().ok_or_else(invalid)?;
+        let mut cells = if palette.len() == 1 {
+            vec![0; 64]
+        } else {
+            let Some(Tag::LongArray(d)) = b.get("data") else { return Err(invalid()) };
+            let bits = omt_world::packing::java_biome_bits(palette.len()) as usize;
+            if d.len() != 64usize.div_ceil(64 / bits) {
+                return Err(invalid());
+            }
+            let cells = unpack_java_biome_cells(d, palette.len());
+            if cells.iter().any(|&v| v as usize >= palette.len()) {
+                return Err(invalid());
+            }
+            cells
         };
         let id = match palette.iter().position(|p| p == biome) {
             Some(i) => i as u16,
@@ -103,7 +119,7 @@ pub fn paint_java_chunk(chunk: &mut Tag, cx: i32, cz: i32, sel: Sel, biome: &str
         }
         sec.insert("biomes", Tag::Compound(f));
     }
-    changed
+    Ok(changed)
 }
 
 fn legal_bits(len: usize) -> u8 {
@@ -112,11 +128,16 @@ fn legal_bits(len: usize) -> u8 {
 }
 
 /// Paint one slot (blocks of the box inside it); returns blocks changed.
-pub fn paint_slot(slot: &mut BedrockBiomeSlot, below: Option<&BedrockBiomeSlot>, sel: Sel, cx: i32, cz: i32, base_y: i32, id: i32) -> u64 {
+pub fn paint_slot(slot: &mut BedrockBiomeSlot, below: Option<&BedrockBiomeSlot>, sel: Sel, cx: i32, cz: i32, base_y: i32, id: i32) -> Result<u64> {
+    let invalid = || EditError::Corrupt("invalid Bedrock biome storage".into());
     if matches!(slot, BedrockBiomeSlot::NonExistent) {
-        *slot = below.cloned().filter(|s| !matches!(s, BedrockBiomeSlot::NonExistent)).unwrap_or(BedrockBiomeSlot::Storage { palette: vec![id], indices: None, bits: 0 });
+        *slot = below.cloned().filter(|s| !matches!(s, BedrockBiomeSlot::NonExistent)).ok_or_else(invalid)?;
     }
-    let BedrockBiomeSlot::Storage { palette, indices, bits } = slot else { return 0 };
+    let BedrockBiomeSlot::Storage { palette, indices, bits } = slot else { return Err(invalid()) };
+    if !(1..=4096).contains(&palette.len()) || indices.as_ref().is_some_and(|idx|
+        idx.len() != 4096 || idx.iter().any(|&i| i as usize >= palette.len())) {
+        return Err(invalid());
+    }
     let mut idx = indices.clone().unwrap_or_else(|| vec![0; 4096]);
     let pid = match palette.iter().position(|&p| p == id) {
         Some(i) => i as u16,
@@ -154,15 +175,41 @@ pub fn paint_slot(slot: &mut BedrockBiomeSlot, below: Option<&BedrockBiomeSlot>,
         *bits = legal_bits(new_pal.len());
     }
     *palette = new_pal;
-    n
+    Ok(n)
+}
+
+/// Materialize inherited slots before painting. A slot immediately above
+/// the selection must still inherit its original values after painting.
+fn paint_column(d: &mut Data3d, sel: Sel, cx: i32, cz: i32, id: i32, min_y: i32) -> Result<u64> {
+    let first = (sel.min[1] - min_y).div_euclid(16) as usize;
+    let last = (sel.max[1] - min_y).div_euclid(16) as usize;
+    while d.subchunks.len() <= last {
+        d.subchunks.push(BedrockBiomeSlot::NonExistent);
+    }
+    let mut changed = 0;
+    // Paint from the top down. Each inheritance lookup observes the
+    // original lower slots and cannot spread an edit into the next one.
+    for s in (first..=last).rev() {
+        let above_inherits = matches!(d.subchunks.get(s + 1), Some(BedrockBiomeSlot::NonExistent));
+        let below = d.subchunks[..s].iter().rev().find(|b| !matches!(b, BedrockBiomeSlot::NonExistent)).cloned();
+        if above_inherits {
+            d.subchunks[s + 1] = match &d.subchunks[s] {
+                BedrockBiomeSlot::NonExistent => below.clone().ok_or_else(|| EditError::Corrupt("biome storage missing below selection".into()))?,
+                v => v.clone(),
+            };
+        }
+        changed += paint_slot(&mut d.subchunks[s], below.as_ref(), sel, cx, cz, min_y + s as i32 * 16, id)?;
+    }
+    Ok(changed)
 }
 
 fn paint_bedrock(w: &BedrockWorld, dim: u8, sel: Sel, id: i32, min_y: i32, cancel: &(dyn Fn() -> bool + Sync)) -> Result<(Report, Undo)> {
     let mut report = Report::default();
     let mut undo = Vec::new();
+    let mut writes = Vec::new();
     for (cx, cz) in sel.chunks() {
         if cancel() {
-            break;
+            return Err(EditError::Cancelled);
         }
         let key = keys::data3d_key(cx, cz, dim);
         let Some(raw) = w.raw_get(&key)? else {
@@ -170,22 +217,15 @@ fn paint_bedrock(w: &BedrockWorld, dim: u8, sel: Sel, id: i32, min_y: i32, cance
             continue;
         };
         let mut d = Data3d::parse(&raw).map_err(|e| EditError::Corrupt(e.to_string()))?;
-        let mut n = 0;
-        for s in (sel.min[1] - min_y).div_euclid(16)..=(sel.max[1] - min_y).div_euclid(16) {
-            let s = s as usize;
-            while d.subchunks.len() <= s {
-                d.subchunks.push(BedrockBiomeSlot::NonExistent);
-            }
-            let below = if s > 0 { d.subchunks[..s].iter().rev().find(|x| !matches!(x, BedrockBiomeSlot::NonExistent)).cloned() } else { None };
-            n += paint_slot(&mut d.subchunks[s], below.as_ref(), sel, cx, cz, min_y + s as i32 * 16, id);
-        }
+        let n = paint_column(&mut d, sel, cx, cz, id, min_y)?;
         if n > 0 {
-            w.raw_put_many(&[(key.clone(), d.serialize())])?;
+            writes.push((key.clone(), d.serialize()));
             undo.push((key, Some(raw)));
             report.changed += n;
             report.chunks += 1;
         }
     }
+    w.raw_put_many(&writes)?;
     Ok((report, Undo::Bedrock(undo)))
 }
 
@@ -194,11 +234,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn painting_inherited_slots_never_changes_cells_outside_box() {
+        let mut d = Data3d { heightmap: vec![0; 256], subchunks: vec![
+            BedrockBiomeSlot::uniform(1),
+            BedrockBiomeSlot::NonExistent,
+            BedrockBiomeSlot::NonExistent,
+            BedrockBiomeSlot::NonExistent,
+        ] };
+        let sel = Sel::new([1, 10, 2], [1, 20, 2]);
+        assert_eq!(paint_column(&mut d, sel, 0, 0, 7, 0).unwrap(), 11);
+        let back = Data3d::parse(&d.serialize()).unwrap();
+        for y in 0..64 {
+            assert_eq!(back.biome_at(1, y, 2), Some(if (10..=20).contains(&y) { 7 } else { 1 }));
+            assert_eq!(back.biome_at(1, y, 3), Some(1));
+        }
+    }
+
+    #[test]
     fn java_cells_paint_and_compact() {
         let sec = Tag::Compound(vec![("Y".into(), Tag::Byte(4)), ("biomes".into(), Tag::Compound(vec![("palette".into(), Tag::List(vec![Tag::String("minecraft:plains".into())]))]))]);
         let mut chunk = Tag::Compound(vec![("sections".into(), Tag::List(vec![sec]))]);
         // Cells x 0..=1 (blocks 0..7), z 0, y 64..67 → 2 cells.
-        let n = paint_java_chunk(&mut chunk, 0, 0, Sel::new([0, 64, 0], [7, 67, 3]), "minecraft:desert");
+        let n = paint_java_chunk(&mut chunk, 0, 0, Sel::new([0, 64, 0], [7, 67, 3]), "minecraft:desert").unwrap();
         assert_eq!(n, 2);
         let b = chunk.get("sections").and_then(Tag::as_list).unwrap()[0].get("biomes").unwrap().clone();
         let pal = b.get("palette").and_then(Tag::as_list).unwrap();
@@ -212,7 +269,7 @@ mod tests {
         assert_eq!(data[1], desert);
         assert_ne!(data[2], desert);
         // Painting everything compacts back to one entry.
-        paint_java_chunk(&mut chunk, 0, 0, Sel::new([0, 64, 0], [15, 79, 15]), "minecraft:desert");
+        paint_java_chunk(&mut chunk, 0, 0, Sel::new([0, 64, 0], [15, 79, 15]), "minecraft:desert").unwrap();
         let b = chunk.get("sections").and_then(Tag::as_list).unwrap()[0].get("biomes").unwrap().clone();
         assert_eq!(b.get("palette").and_then(Tag::as_list).unwrap().len(), 1);
         assert!(b.get("data").is_none());
@@ -222,7 +279,7 @@ mod tests {
     fn bedrock_slot_paint_materializes_and_compacts() {
         let below = BedrockBiomeSlot::Storage { palette: vec![1], indices: None, bits: 0 };
         let mut slot = BedrockBiomeSlot::NonExistent;
-        let n = paint_slot(&mut slot, Some(&below), Sel::new([0, 0, 0], [0, 0, 0]), 0, 0, 0, 2);
+        let n = paint_slot(&mut slot, Some(&below), Sel::new([0, 0, 0], [0, 0, 0]), 0, 0, 0, 2).unwrap();
         assert_eq!(n, 1);
         let BedrockBiomeSlot::Storage { palette, indices, bits } = &slot else { panic!() };
         assert_eq!(palette, &vec![1, 2]);

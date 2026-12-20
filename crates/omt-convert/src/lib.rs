@@ -29,6 +29,8 @@
 
 pub mod biomes;
 pub mod block_entities;
+mod actor_fields;
+mod chest;
 pub mod chunk_bedrock;
 pub mod chunk_java;
 pub mod chunk_to_java;
@@ -36,6 +38,7 @@ pub mod entities;
 pub mod entity_convert;
 pub mod error;
 pub mod items;
+mod layers;
 pub mod level;
 pub mod world;
 pub mod loss;

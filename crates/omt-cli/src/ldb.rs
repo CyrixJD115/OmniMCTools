@@ -34,9 +34,10 @@ enum Command {
 }
 
 pub fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
-    let detected = detect(&args.world)?;
+    let input = crate::WorldInput::open(&args.world)?;
+    let detected = detect(input.root())?;
     let omt_world::Detected::BedrockFolder { root, .. } = &detected else {
-        return Err("ldb browsing supports Bedrock folders".into());
+        return Err("ldb browsing requires a Bedrock world".into());
     };
     let world = omt_bedrock::BedrockWorld::open_read_only(root)?;
     match &args.command {
@@ -59,8 +60,7 @@ pub fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         Command::Get { key, nbt } => {
             let bytes = hex_decode(key).ok_or("key must be hex")?;
             let Some(v) = world.raw_get(&bytes)? else {
-                eprintln!("key not found");
-                std::process::exit(1);
+                return Err("key not found".into());
             };
             if *nbt {
                 match omt_bedrock::store::parse_actor_nbt(&v) {

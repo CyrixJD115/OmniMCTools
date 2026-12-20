@@ -1,6 +1,6 @@
 //! Anvil region files (`.mca`): 8 KiB header (location + timestamp tables,
 //! 4096 bytes each), 4 KiB sectors, chunk payloads with a 5-byte lead-in
-//! (length u32 BE, scheme u8: 1 gzip / 2 zlib / 3 raw).
+//! (length u32 BE, scheme u8: 1 gzip / 2 zlib / 3 raw / 4 LZ4Block).
 //!
 //! Includes UMT's documented corruption-lenient behaviors (addendum §4):
 //! duplicate/invalid location entries are ignored, preferring the last one.
@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use omt_nbt::{ByteOrder, Container, Nbt};
 use omt_nbt::container::{REGION_SCHEME_GZIP, REGION_SCHEME_NONE, REGION_SCHEME_ZLIB};
 
+pub const REGION_SCHEME_LZ4: u8 = 4;
+const MAX_CHUNK_BYTES: usize = 256 * 1024 * 1024;
 pub const SECTOR_BYTES: usize = 4096;
 pub const HEADER_BYTES: usize = 8192;
 
@@ -87,14 +89,12 @@ impl RegionFile {
             // "Invalid index offset!" behavior); duplicates keep the LAST
             // entry ("Duplicates have been ignored") unless the earlier
             // entry owns different sectors.
-            if off as u64 >= max_sector || cnt > 256 {
+            if off < 2 || u64::from(off + cnt) > max_sector {
                 continue;
             }
-            if let Some(&prev) = seen_sectors.get(&off) {
-                let _ = prev;
-                // duplicate sector entry: keep the newest writer (i)
+            if let Some(prev) = seen_sectors.insert(off, i as u16) {
+                locations.remove(&prev);
             }
-            seen_sectors.insert(off, i as u16);
             locations.insert(i as u16, Location { offset_sectors: off, count_sectors: cnt });
         }
         let mut timestamps = BTreeMap::new();
@@ -120,7 +120,9 @@ impl RegionFile {
         let mut it = rest.split('.');
         let x: i32 = it.next()?.parse().ok()?;
         let z: i32 = it.next()?.parse().ok()?;
-        Some((x, z))
+        x.checked_mul(32)?;
+        z.checked_mul(32)?;
+        it.next().is_none().then_some((x, z))
     }
 
     pub fn path(&self) -> &Path {
@@ -207,28 +209,39 @@ impl RegionFile {
         if len == 0 {
             return Err(RegionError::Corrupt { x, z, reason: "zero length".into() });
         }
-        // `len` counts the scheme byte; payload is len-1.
-        let payload = &sector[5..5 + (len - 1).min(sector.len() - 5)];
-        if scheme & EXTERNAL_FLAG != 0 {
-            let ext = self.path.with_file_name(format!("c.{x}.{z}.mcc"));
-            let data = std::fs::read(&ext)
-                .map_err(|e| RegionError::Corrupt { x, z, reason: format!("external payload {}: {e}", ext.display()) })?;
-            return match scheme & !EXTERNAL_FLAG {
-                REGION_SCHEME_GZIP | REGION_SCHEME_ZLIB => Container::decode(&data)
-                    .map(|(d, _)| d)
-                    .map_err(|e| RegionError::Corrupt { x, z, reason: e.to_string() }),
-                REGION_SCHEME_NONE => Ok(data),
-                other => Err(RegionError::Corrupt { x, z, reason: format!("unknown scheme {other}") }),
-            };
-        }
-        match scheme {
-            REGION_SCHEME_GZIP | REGION_SCHEME_ZLIB => {
-                let (data, _) = Container::decode(payload)
-                    .map_err(|e| RegionError::Corrupt { x, z, reason: e.to_string() })?;
-                Ok(data)
+        // The size includes the scheme byte, never sector padding.
+        let corrupt = |reason| RegionError::Corrupt { x, z, reason };
+        let external;
+        let payload = if scheme & EXTERNAL_FLAG != 0 {
+            use std::io::Read;
+            if len != 1 {
+                return Err(corrupt("external chunk includes inline data".into()));
+            }
+            let path = self.path.with_file_name(format!("c.{x}.{z}.mcc"));
+            let mut data = Vec::new();
+            std::fs::File::open(&path)
+                .and_then(|f| f.take((MAX_CHUNK_BYTES + 1) as u64).read_to_end(&mut data))
+                .map_err(|e| corrupt(format!("external payload {}: {e}", path.display())))?;
+            if data.len() > MAX_CHUNK_BYTES {
+                return Err(corrupt("external chunk exceeds size limit".into()));
+            }
+            external = data;
+            &external[..]
+        } else {
+            sector[5..].get(..len - 1).ok_or_else(|| corrupt("payload exceeds allocated sectors".into()))?
+        };
+        match scheme & !EXTERNAL_FLAG {
+            kind @ (REGION_SCHEME_GZIP | REGION_SCHEME_ZLIB) => {
+                let expected = if kind == REGION_SCHEME_GZIP { Container::Gzip } else { Container::Zlib };
+                if Container::detect(payload) != expected {
+                    return Err(corrupt(format!("invalid {expected:?} header")));
+                }
+                Container::decode_limited(payload, MAX_CHUNK_BYTES).map(|(d, _)| d)
+                    .map_err(|e| corrupt(e.to_string()))
             }
             REGION_SCHEME_NONE => Ok(payload.to_vec()),
-            other => Err(RegionError::Corrupt { x, z, reason: format!("unknown scheme {other}") }),
+            REGION_SCHEME_LZ4 => crate::lz4::decode(payload, MAX_CHUNK_BYTES).map_err(corrupt),
+            other => Err(corrupt(format!("unknown scheme {other}"))),
         }
     }
 
@@ -312,6 +325,35 @@ impl RegionFile {
     }
 }
 
+/// A set of compressed replacements for a single region. The editor
+/// snapshots only the region itself for undo, so creating or overwriting
+/// external payloads must be refused before committing any changes.
+#[derive(Debug, Default)]
+pub struct RegionPatches {
+    entries: BTreeMap<u16, Vec<u8>>,
+}
+
+impl RegionPatches {
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn insert(&mut self, x: i32, z: i32, raw: &[u8]) -> Result<(), RegionError> {
+        let compressed = Container::Zlib.encode(raw);
+        if (compressed.len() + 5).div_ceil(SECTOR_BYTES) > MAX_INLINE_SECTORS {
+            return Err(RegionError::Corrupt {
+                x, z, reason: "edit would require an external .mcc payload".into(),
+            });
+        }
+        let mut entry = Vec::with_capacity(compressed.len() + 5);
+        entry.extend_from_slice(&(compressed.len() as u32 + 1).to_be_bytes());
+        entry.push(REGION_SCHEME_ZLIB);
+        entry.extend_from_slice(&compressed);
+        self.entries.insert(local_index(x, z), entry);
+        Ok(())
+    }
+}
+
 impl RegionFile {
     /// Rebuild this region with chunk `(x, z)` replaced by (or set to) the
     /// uncompressed NBT payload `raw` (zlib, current timestamp). Every other
@@ -319,6 +361,63 @@ impl RegionFile {
     /// edited chunk back into its region.
     pub fn with_chunk(&self, bytes: &[u8], x: i32, z: i32, raw: &[u8], timestamp: u32) -> Vec<u8> {
         let target = local_index(x, z);
+        let mut fresh = Vec::new();
+        let compressed = Container::Zlib.encode(raw);
+        if (compressed.len() + 5).div_ceil(SECTOR_BYTES) > MAX_INLINE_SECTORS {
+            // Vanilla's oversized form: stub + external c.x.z.mcc.
+            if let Some(dir) = self.path.parent() {
+                let _ = std::fs::write(dir.join(format!("c.{x}.{z}.mcc")), &compressed);
+            }
+            fresh.extend_from_slice(&1u32.to_be_bytes());
+            fresh.push(REGION_SCHEME_ZLIB | EXTERNAL_FLAG);
+        } else {
+            fresh.extend_from_slice(&(compressed.len() as u32 + 1).to_be_bytes());
+            fresh.push(REGION_SCHEME_ZLIB);
+            fresh.extend_from_slice(&compressed);
+        }
+        self.rebuild(bytes, BTreeMap::from([(target, fresh)]), timestamp)
+    }
+
+    /// Rebuild once for an entire edit. Reject incomplete input rather
+    /// than propagating the lenient reader's dropped or truncated entries.
+    pub fn with_patches(&self, bytes: &[u8], patches: RegionPatches, timestamp: u32) -> Result<Vec<u8>, RegionError> {
+        self.validate_for_rewrite(bytes)?;
+        Ok(self.rebuild(bytes, patches.entries, timestamp))
+    }
+
+    /// Refuse malformed, truncated or overlapping sectors before a
+    /// read-modify-write, even when the preview reader accepted the file.
+    pub fn validate_for_rewrite(&self, bytes: &[u8]) -> Result<(), RegionError> {
+        if bytes.len() < HEADER_BYTES {
+            return Err(RegionError::TooSmall(bytes.len() as u64));
+        }
+        for (idx, entry) in bytes[..SECTOR_BYTES].as_chunks::<4>().0.iter().enumerate() {
+            if *entry == [0; 4] {
+                continue;
+            }
+            let valid = self.locations.get(&(idx as u16)).is_some_and(|loc| {
+                loc.offset_sectors >= 2 &&
+                    (loc.offset_sectors + loc.count_sectors) as u64 * SECTOR_BYTES as u64 <= bytes.len() as u64
+            });
+            if !valid {
+                return Err(RegionError::Corrupt {
+                    x: (idx % 32) as i32, z: (idx / 32) as i32,
+                    reason: "invalid region location table, refusing to rewrite".into(),
+                });
+            }
+        }
+        let mut ranges: Vec<_> = self.locations.values()
+            .map(|l| (l.offset_sectors, l.offset_sectors + l.count_sectors)).collect();
+        ranges.sort_unstable();
+        if ranges.windows(2).any(|w| w[0].1 > w[1].0) {
+            return Err(RegionError::Corrupt {
+                x: 0, z: 0, reason: "overlapping region sectors, refusing to rewrite".into(),
+            });
+        }
+        Ok(())
+    }
+
+    fn rebuild(&self, bytes: &[u8], mut updates: BTreeMap<u16, Vec<u8>>, timestamp: u32) -> Vec<u8> {
         let mut offsets = [0u8; 4096];
         let mut times = [0u8; 4096];
         let mut body: Vec<u8> = Vec::new();
@@ -336,25 +435,9 @@ impl RegionFile {
             body.extend_from_slice(entry);
             body.resize(body.len().div_ceil(SECTOR_BYTES) * SECTOR_BYTES, 0);
         };
-        let mut fresh = Vec::new();
-        let compressed = Container::Zlib.encode(raw);
-        if (compressed.len() + 5).div_ceil(SECTOR_BYTES) > MAX_INLINE_SECTORS {
-            // Vanilla's oversized form: stub + external c.x.z.mcc.
-            if let Some(dir) = self.path.parent() {
-                let _ = std::fs::write(dir.join(format!("c.{x}.{z}.mcc")), &compressed);
-            }
-            fresh.extend_from_slice(&1u32.to_be_bytes());
-            fresh.push(REGION_SCHEME_ZLIB | EXTERNAL_FLAG);
-        } else {
-            fresh.extend_from_slice(&(compressed.len() as u32 + 1).to_be_bytes());
-            fresh.push(REGION_SCHEME_ZLIB);
-            fresh.extend_from_slice(&compressed);
-        }
-        let mut wrote_target = false;
         for (&idx, loc) in &self.locations {
-            if idx == target {
+            if let Some(fresh) = updates.remove(&idx) {
                 place(idx, &fresh, Some(timestamp), &mut body);
-                wrote_target = true;
                 continue;
             }
             let start = loc.offset_sectors as usize * SECTOR_BYTES;
@@ -363,8 +446,8 @@ impl RegionFile {
                 place(idx, &bytes[start..end], self.timestamps.get(&idx).copied(), &mut body);
             }
         }
-        if !wrote_target {
-            place(target, &fresh, Some(timestamp), &mut body);
+        for (idx, fresh) in updates {
+            place(idx, &fresh, Some(timestamp), &mut body);
         }
         let mut image = Vec::with_capacity(HEADER_BYTES + body.len());
         image.extend_from_slice(&offsets);
@@ -514,6 +597,26 @@ mod tests {
             ]),
         };
         omt_nbt::write(&nbt, ByteOrder::Big).unwrap()
+    }
+
+    #[test]
+    fn batch_replacement_matches_sequential_edits() {
+        let path = Path::new("r.-1.0.mca");
+        let mut w = RegionWriter::new();
+        for x in -16..0 {
+            w.put(x, 0, demo_chunk_nbt(x, 0), 7);
+        }
+        let original = w.finish();
+        let region = RegionFile::from_bytes(path, &original).unwrap();
+        let mut patches = RegionPatches::default();
+        let mut sequential = original.clone();
+        for x in (-16..0).step_by(2) {
+            let raw = demo_chunk_nbt(x, 2);
+            patches.insert(x, 0, &raw).unwrap();
+            sequential = RegionFile::from_bytes(path, &sequential).unwrap().with_chunk(&sequential, x, 0, &raw, 99);
+        }
+        assert_eq!(region.with_patches(&original, patches, 99).unwrap(), sequential);
+        assert!(region.with_patches(&original[..original.len()-1], RegionPatches::default(), 99).is_err());
     }
 
     #[test]

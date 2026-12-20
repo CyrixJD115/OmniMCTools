@@ -21,7 +21,7 @@ pub struct Row {
     pub depth: usize,
     /// Display name (compound key, `[i]` for list items, `""` root label).
     pub label: String,
-    pub type_name: &'static str,
+    pub kind: omt_nbt::TagId,
     /// SNBT for scalar/array rows (editable); `None` for containers.
     pub value_snbt: Option<String>,
     pub is_container: bool,
@@ -50,11 +50,37 @@ impl Row {
     }
 }
 
+/// Bounded previews avoid formatting entire chunk arrays on each expand,
+/// selection and search. Editing and clipboard actions still use the tag.
+pub(crate) fn value_preview(tag: &Tag) -> Option<String> {
+    let len = match tag {
+        Tag::List(_) | Tag::Compound(_) => return None,
+        Tag::ByteArray(v) => v.len(),
+        Tag::IntArray(v) => v.len(),
+        Tag::LongArray(v) => v.len(),
+        Tag::String(s) if s.len() > 320 => {
+            return Some(snbt::to_snbt(&Tag::String(s.chars().take(81).collect())));
+        }
+        _ => 0,
+    };
+    if len > 80 {
+        Some(format!("[{len} elements]"))
+    } else {
+        Some(snbt::to_snbt(tag))
+    }
+}
+
 /// Collect paths whose key or (bounded) scalar value contains `q`.
 pub fn collect_hits(tag: &Tag, q: &str, path: &mut TagPath, out: &mut Vec<TagPath>) {
     let name_hit = matches!(path.last(), Some(omt_nbt::PathSeg::Key(k)) if k.contains(q));
     let value_hit = match tag {
         Tag::Compound(_) | Tag::List(_) => false,
+        // Even the shortest possible SNBT for these exceeds the search budget.
+        Tag::ByteArray(v) if v.len() > 2048 => false,
+        Tag::IntArray(v) if v.len() > 2048 => false,
+        Tag::LongArray(v) if v.len() > 2048 => false,
+        Tag::String(v) if v.len() > 4096 => false,
+        _ if name_hit => false,
         scalar => {
             let s = snbt::to_snbt(scalar);
             s.len() <= 4096 && s.contains(q)
@@ -110,7 +136,7 @@ impl crate::editor::EditorTab {
             crate::editor::Sink::JavaChunk { .. } => omt_script::Edition::Java,
             crate::editor::Sink::BedrockKey(_) | crate::editor::Sink::BedrockSequence(_) | crate::editor::Sink::BedrockActors(_) => omt_script::Edition::Bedrock,
             crate::editor::Sink::File | crate::editor::Sink::WorkspaceFile(_) => match self.doc.format {
-                omt_nbt::NbtFormat::RawLittleEndian | omt_nbt::NbtFormat::BedrockLevelDat => omt_script::Edition::Bedrock,
+                omt_nbt::NbtFormat::RawLittleEndian | omt_nbt::NbtFormat::GzipLittleEndian | omt_nbt::NbtFormat::ZlibLittleEndian | omt_nbt::NbtFormat::BedrockLevelDat => omt_script::Edition::Bedrock,
                 _ => omt_script::Edition::Java,
             },
         };
@@ -128,15 +154,16 @@ impl crate::editor::EditorTab {
     pub(crate) fn refresh_extensions(&mut self) {
         let Some(mgr) = self.ext.clone() else { return };
         let rev = mgr.revision();
-        let root = self.doc.root().clone();
+        let root = self.doc.root();
         if let Some((cached_rev, cached_root, styles)) = &self.ext_cache
             && *cached_rev == rev
-            && *cached_root == root
+            && cached_root == root
         {
             self.ext_styles = styles.clone();
             return;
         }
         let ctx = self.script_context();
+        let root = root.clone();
         let run = mgr.run(&self.doc.nbt.name, &root, &ctx);
         let mut notes: Vec<String> = Vec::new();
         let cache_root = if let Some(new_root) = run.edited_root {

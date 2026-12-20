@@ -121,6 +121,12 @@ fn band_budget(requested: usize) -> usize {
 
 pub fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
     let started = std::time::Instant::now();
+    if args.dim > 2 {
+        return Err("--dim must be 0, 1, or 2".into());
+    }
+    if args.out.try_exists()? && args.world.canonicalize()? == args.out.canonicalize()? {
+        return Err("output must differ from the source world".into());
+    }
     let (src, world, ws) = open_source(&args.world, args.dim)?;
     let index_time = started.elapsed();
     let mut opts = RenderOptions::for_dimension(args.dim);
@@ -141,6 +147,11 @@ pub fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         Some((a, b, c, d)) => (a.max(wx0), b.max(wz0), c.min(wx1), d.min(wz1)),
         None => (wx0, wz0, wx1, wz1),
     };
+    // Malformed indices can contain unbounded i32 coordinates. Bound
+    // arithmetic before computing pixel spans or iterating the rectangle.
+    if [x0, z0, x1, z1].iter().any(|v| v.unsigned_abs() > 1_875_000) {
+        return Err("render exceeds the 30 million block limit. Select a smaller --bounds area".into());
+    }
     if x0 > x1 || z0 > z1 || !src.chunks().any_in_rect(x0, z0, x1, z1) {
         return Err("no chunks to render in that dimension/area".into());
     }
@@ -172,8 +183,9 @@ pub fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         .into());
     }
 
-    let file = std::fs::File::create(&args.out)?;
-    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), pw as u32, ph as u32);
+    let parent = args.out.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(file.as_file_mut()), pw as u32, ph as u32);
     enc.set_color(png::ColorType::Rgba);
     enc.set_depth(png::BitDepth::Eight);
     enc.set_compression(png::Compression::Fast);
@@ -207,7 +219,9 @@ pub fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
     }
     let stats = stats.ok_or("render cancelled")?;
     stream.finish()?;
-    drop(writer);
+    writer.finish()?;
+    file.as_file().sync_all()?;
+    file.persist(&args.out)?;
     drop(src);
     drop(world);
     if let Some(ws) = ws {

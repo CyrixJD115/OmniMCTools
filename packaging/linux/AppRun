@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+base=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+case "${1-}" in
+    --cli) shift; exec "$base/usr/bin/omt" "$@" ;;
+    --version) exec "$base/usr/bin/omt" "$@" ;;
+    *) exec "$base/usr/bin/omt-gui" "$@" ;;
+esac

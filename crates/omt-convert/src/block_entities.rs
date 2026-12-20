@@ -86,7 +86,7 @@ pub fn plain_text(t: &Tag) -> String {
             }
         }
         Tag::Compound(_) => {
-            let mut out = t.get("text").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let mut out = t.get("text").or_else(|| t.get("")).and_then(Tag::as_str).unwrap_or("").to_string();
             if let Some(extra) = t.get("extra").and_then(|e| e.as_list()) {
                 for e in extra {
                     out.push_str(&plain_text(e));
@@ -117,11 +117,11 @@ fn json_text(v: &serde_json::Value) -> String {
 }
 
 /// Java loot table id → Bedrock path, and back.
-fn loot_to_bedrock(id: &str) -> String {
+pub(crate) fn loot_to_bedrock(id: &str) -> String {
     format!("loot_tables/{}.json", short(id))
 }
 
-fn loot_to_java(path: &str) -> String {
+pub(crate) fn loot_to_java(path: &str) -> String {
     let p = path.trim_start_matches("loot_tables/").trim_end_matches(".json");
     format!("minecraft:{p}")
 }
@@ -139,8 +139,8 @@ fn push(c: &mut Vec<(String, Tag)>, k: &str, v: Tag) {
     c.push((k.to_string(), v));
 }
 
-fn xyz(be: &Tag) -> Option<(i32, i32, i32)> {
-    Some((int(be.get("x"))? as i32, int(be.get("y"))? as i32, int(be.get("z"))? as i32))
+pub(crate) fn xyz(be: &Tag) -> Option<(i32, i32, i32)> {
+    Some((int(be.get("x"))?.try_into().ok()?, int(be.get("y"))?.try_into().ok()?, int(be.get("z"))?.try_into().ok()?))
 }
 
 // ---------------------------------------------------------------------------
@@ -155,7 +155,10 @@ pub fn java_to_bedrock(be: &Tag, ctx: &mut BeCtx<'_>) -> Option<Tag> {
         ctx.report.record(LossKind::UnmappedId, format!("block_entities {jid}"), "no Bedrock block entity for this Java id; dropped");
         return None;
     };
-    let (x, y, z) = xyz(be)?;
+    let Some((x, y, z)) = xyz(be) else {
+        ctx.report.dropped(format!("block_entities {bid}"), "missing or invalid coordinates");
+        return None;
+    };
     let mut c: Vec<(String, Tag)> = Vec::new();
     push(&mut c, "id", Tag::String(bid.into()));
     push(&mut c, "x", Tag::Int(x));
@@ -168,6 +171,9 @@ pub fn java_to_bedrock(be: &Tag, ctx: &mut BeCtx<'_>) -> Option<Tag> {
     if let Some(lt) = be.get("LootTable").and_then(|t| t.as_str()) {
         push(&mut c, "LootTable", Tag::String(loot_to_bedrock(lt)));
         if let Some(seed) = int(be.get("LootTableSeed")) {
+            if i32::try_from(seed).is_err() {
+                ctx.report.record(LossKind::ValueCoerced, "LootTableSeed", "Bedrock stores a 32-bit seed");
+            }
             push(&mut c, "LootTableSeed", Tag::Int(seed as i32));
         }
     }
@@ -175,12 +181,7 @@ pub fn java_to_bedrock(be: &Tag, ctx: &mut BeCtx<'_>) -> Option<Tag> {
         let mut out = Vec::new();
         for it in items {
             match java_stack_to_bedrock(it, ctx.items) {
-                Ok((mut b, rep)) => {
-                    if let (Some(slot), Tag::Compound(bc)) = (it.get("Slot"), &mut b)
-                        && !bc.iter().any(|(k, _)| k == "Slot")
-                    {
-                        bc.push(("Slot".into(), slot.clone()));
-                    }
+                Ok((b, rep)) => {
                     ctx.report.extend(&rep);
                     out.push(b);
                 }
@@ -343,7 +344,7 @@ fn java_sign_side(side: Option<&Tag>) -> Tag {
 /// Translate one Bedrock block entity to Java (26.3 field shapes).
 pub fn bedrock_to_java(be: &Tag, ctx: &mut BeCtx<'_>) -> Option<Tag> {
     let bid = be.get("id").and_then(|t| t.as_str()).unwrap_or("");
-    let Some(jid) = java_id_for(bid) else {
+    let Some(mut jid) = java_id_for(bid) else {
         let why = if BEDROCK_ONLY.contains(&bid) {
             "Bedrock-only block entity (Java keeps this in the block or as an entity); dropped"
         } else {
@@ -352,8 +353,14 @@ pub fn bedrock_to_java(be: &Tag, ctx: &mut BeCtx<'_>) -> Option<Tag> {
         ctx.report.record(LossKind::UnmappedId, format!("block_entities {bid}"), why);
         return None;
     };
-    let (x, y, z) = xyz(be)?;
+    let Some((x, y, z)) = xyz(be) else {
+        ctx.report.dropped(format!("block_entities {bid}"), "missing or invalid coordinates");
+        return None;
+    };
     let mut c: Vec<(String, Tag)> = Vec::new();
+    if bid == "Chest" && (ctx.block_at)(x, y, z).as_deref() == Some("minecraft:trapped_chest") {
+        jid = "minecraft:trapped_chest".into();
+    }
     push(&mut c, "id", Tag::String(jid.clone()));
     push(&mut c, "x", Tag::Int(x));
     push(&mut c, "y", Tag::Int(y));
@@ -670,7 +677,7 @@ mod tests {
         assert_eq!(item.get("Count").unwrap().as_i64(), Some(5));
         assert_eq!(item.get("Slot").unwrap().as_i64(), Some(0));
 
-        let sign = from_snbt(r#"{id:"minecraft:sign", x:0, y:0, z:0, is_waxed:1b, front_text:{messages:["Hello", {text:"World"}, '"json"', ""], color:"red", has_glowing_text:1b}}"#).unwrap();
+        let sign = from_snbt(r#"{id:"minecraft:sign", x:0, y:0, z:0, is_waxed:1b, front_text:{messages:[{"":"Hello"}, {text:"World"}, {"":"json"}, {"":""}], color:"red", has_glowing_text:1b}}"#).unwrap();
         let (b, _) = ctx_run(|c| java_to_bedrock(&sign, c));
         let b = b.unwrap();
         let front = b.get("FrontText").unwrap();

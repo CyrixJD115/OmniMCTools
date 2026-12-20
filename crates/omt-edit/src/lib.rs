@@ -19,6 +19,10 @@ pub mod block_entities;
 pub mod biome;
 pub mod entities;
 pub mod java;
+mod history;
+mod shape;
+pub use history::swap;
+pub use shape::Shape;
 pub mod structure;
 pub mod transform;
 pub mod verify;
@@ -43,12 +47,38 @@ impl Sel {
     }
 
     pub fn size(&self) -> [i32; 3] {
-        [self.max[0] - self.min[0] + 1, self.max[1] - self.min[1] + 1, self.max[2] - self.min[2] + 1]
+        std::array::from_fn(|i| self.max[i].saturating_sub(self.min[i]).saturating_add(1).max(0))
     }
 
     pub fn volume(&self) -> u64 {
-        let s = self.size();
-        s[0] as u64 * s[1] as u64 * s[2] as u64
+        (0..3).map(|i| (self.max[i] as i64 - self.min[i] as i64 + 1).max(0) as u64)
+            .fold(1, u64::saturating_mul)
+    }
+
+    /// Validate the work before iterating chunks or allocating a volume.
+    pub fn validate(&self) -> Result<()> {
+        if self.volume() == 0 {
+            return Err(EditError::Other("the selection is outside the dimension".into()));
+        }
+        if self.min[1] < -2048 || self.max[1] > 2047 {
+            return Err(EditError::Other("selection exceeds the supported section range".into()));
+        }
+        if [0, 2].iter().any(|&i| self.min[i] < -30_000_000 || self.max[i] > 30_000_000) {
+            return Err(EditError::Other("X and Z must be inside the world border (±30,000,000)".into()));
+        }
+        let span = |i: usize| (self.max[i].div_euclid(16) - self.min[i].div_euclid(16) + 1) as u64;
+        if span(0) * span(2) > 65_536 {
+            return Err(EditError::Other("select at most 65,536 chunks per operation".into()));
+        }
+        Ok(())
+    }
+
+    fn check_copy(&self) -> Result<()> {
+        self.validate()?;
+        if self.volume() > 64 << 20 {
+            return Err(EditError::Other("copy or analyze at most 67,108,864 blocks at a time".into()));
+        }
+        Ok(())
     }
 
     pub fn contains(&self, x: i32, y: i32, z: i32) -> bool {
@@ -83,6 +113,12 @@ impl Block {
         Self { state: BlockState { name, properties: Vec::new() }, bedrock_raw: None }
     }
 
+    /// Parse the block-state syntax shared by the editor and extensions.
+    pub fn parse(value: &str) -> Result<Self> {
+        let Matcher { name, props } = Matcher::try_parse(value)?;
+        Ok(Self { state: BlockState { name, properties: props }, bedrock_raw: None })
+    }
+
     pub fn air() -> Self {
         Self::named("minecraft:air")
     }
@@ -104,18 +140,42 @@ pub struct Matcher {
 }
 
 impl Matcher {
-    /// Parse `name` or `name[key=value,…]`.
-    pub fn parse(s: &str) -> Self {
-        let s = s.trim();
-        let (name, props) = match s.split_once('[') {
-            Some((n, rest)) => {
-                let props = rest.trim_end_matches(']').split(',').filter_map(|kv| kv.split_once('=')).map(|(k, v)| (k.trim().to_string(), v.trim().to_string())).collect();
-                (n.trim(), props)
-            }
-            None => (s, Vec::new()),
+    /// Parse a matcher for use in a write operation. Reject malformed
+    /// properties instead of silently broadening the set of blocks hit.
+    pub fn try_parse(input: &str) -> Result<Self> {
+        let bad = || EditError::Other("use a block ID like oak_log or oak_log[axis=y]".into());
+        let valid = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"._-".contains(&c));
+        let qualified = |s: &str| match s.split_once(':') {
+            Some((ns, id)) => valid(ns) && id.split('/').all(valid),
+            None => s.split('/').all(valid),
         };
+        let mut props = Vec::new();
+        let name = match input.trim().split_once('[') {
+            Some((name, rest)) => {
+                for kv in rest.strip_suffix(']').ok_or_else(bad)?.split(',') {
+                    let (k, v) = kv.split_once('=').ok_or_else(bad)?;
+                    let (k, v) = (k.trim(), v.trim());
+                    let v = if let Some(rest) = v.strip_prefix('"') { rest.strip_suffix('"').ok_or_else(bad)? } else { v };
+                    if !qualified(k) || !qualified(v) || props.iter().any(|(p, _)| p == k) {
+                        return Err(bad());
+                    }
+                    props.push((k.to_string(), v.to_string()));
+                }
+                name.trim()
+            }
+            None => input.trim(),
+        };
+        if !qualified(name) {
+            return Err(bad());
+        }
+        props.sort_unstable();
         let name = if name.contains(':') { name.to_string() } else { format!("minecraft:{name}") };
-        Self { name, props }
+        Ok(Self { name, props })
+    }
+
+    /// Best-effort matcher for searches. Invalid syntax matches no valid ID.
+    pub fn parse(s: &str) -> Self {
+        Self::try_parse(s).unwrap_or_else(|_| Self { name: String::new(), props: Vec::new() })
     }
 
     pub fn matches(&self, s: &BlockState) -> bool {
@@ -133,11 +193,25 @@ pub struct Volume {
 }
 
 impl Volume {
+    /// An unfilled cell of a sparse structure. Unlike air, this never
+    /// overwrites the destination, even when paste includes air.
+    pub const SKIP: u32 = u32::MAX;
+
+    pub fn validate(&self) -> Result<()> {
+        let n = self.size.iter().try_fold(1usize, |n, &v| n.checked_mul(usize::try_from(v).ok()?));
+        if self.idx.is_empty() || n != Some(self.idx.len()) || self.idx.len() > (64 << 20) ||
+            self.idx.iter().any(|&i| i != Self::SKIP && i as usize >= self.palette.len()) {
+            return Err(EditError::Corrupt("invalid volume dimensions or block indices".into()));
+        }
+        Ok(())
+    }
+
     pub fn at(&self, x: i32, y: i32, z: i32) -> Option<&Block> {
         if x < 0 || y < 0 || z < 0 || x >= self.size[0] || y >= self.size[1] || z >= self.size[2] {
             return None;
         }
-        let i = ((y * self.size[2] + z) * self.size[0] + x) as usize;
+        let i = (y as usize).checked_mul(self.size[2] as usize)?.checked_add(z as usize)?
+            .checked_mul(self.size[0] as usize)?.checked_add(x as usize)?;
         self.palette.get(*self.idx.get(i)? as usize)
     }
 }
@@ -147,6 +221,8 @@ impl Volume {
 pub enum Op {
     /// Set every block (or only air) in the box.
     Fill { to: Block, only_air: bool },
+    /// Fill a shape bounded by a box. Cells outside the shape stay intact.
+    Build { bounds: Sel, shape: Shape, to: Block, only_air: bool },
     /// Swap matching blocks.
     Replace { from: Matcher, to: Block },
     /// Set to air.
@@ -156,14 +232,23 @@ pub enum Op {
 }
 
 impl Op {
+    /// Check before looking up cached per-palette decisions.
+    pub(crate) fn includes(&self, x: i32, y: i32, z: i32) -> bool {
+        match self {
+            Self::Build { bounds, shape, .. } => shape.contains(*bounds, x, y, z),
+            _ => true,
+        }
+    }
+
     /// The block to write at a position currently holding `old`
     /// (`None` = leave it).
     pub fn decide<'a>(&'a self, x: i32, y: i32, z: i32, old: &BlockState, air: &'a Block) -> Option<&'a Block> {
         let new = match self {
+            Op::Build { to, only_air, .. } => (self.includes(x, y, z) && (!*only_air || is_air(old))).then_some(to),
             Op::Fill { to, only_air } => (!*only_air || is_air(old)).then_some(to),
             Op::Replace { from, to } => from.matches(old).then_some(to),
             Op::Clear => (!is_air(old)).then_some(air),
-            Op::Paste { vol, origin, skip_air } => vol.at(x - origin[0], y - origin[1], z - origin[2]).filter(|b| !(*skip_air && b.is_air())),
+            Op::Paste { vol, origin, skip_air } => vol.at(x.checked_sub(origin[0])?, y.checked_sub(origin[1])?, z.checked_sub(origin[2])?).filter(|b| !(*skip_air && b.is_air())),
         }?;
         (new.state != *old).then_some(new)
     }
@@ -171,7 +256,8 @@ impl Op {
     /// The box this op writes into, given the selection.
     pub fn target(&self, sel: Sel) -> Sel {
         match self {
-            Op::Paste { vol, origin, .. } => Sel::new(*origin, [origin[0] + vol.size[0] - 1, origin[1] + vol.size[1] - 1, origin[2] + vol.size[2] - 1]),
+            Op::Build { bounds, .. } => *bounds,
+            Op::Paste { vol, origin, .. } => Sel::new(*origin, std::array::from_fn(|i| origin[i].saturating_add(vol.size[i].saturating_sub(1)))) ,
             _ => sel,
         }
     }
@@ -220,6 +306,13 @@ pub enum EditWorld {
     Bedrock(Arc<omt_bedrock::BedrockWorld>),
 }
 
+fn check_dimension(dim: u8) -> Result<()> {
+    if omt_world::Dimension::from_id(dim).is_none() {
+        return Err(EditError::Other(format!("unsupported dimension {dim}")));
+    }
+    Ok(())
+}
+
 /// World Y range per dimension (current versions).
 pub fn y_range(dim: u8) -> (i32, i32) {
     match dim {
@@ -231,7 +324,14 @@ pub fn y_range(dim: u8) -> (i32, i32) {
 
 /// Apply `op` inside `sel` (writes go to the store immediately).
 pub fn apply(w: &EditWorld, dim: u8, sel: Sel, op: &Op, cancel: &(dyn Fn() -> bool + Sync)) -> Result<(Report, Undo)> {
+    check_dimension(dim)?;
     let (lo, hi) = y_range(dim);
+    if let Op::Paste { vol, origin, .. } = op {
+        vol.validate()?;
+        if origin[1] < lo || origin[1].saturating_add(vol.size[1] - 1) > hi {
+            return Err(EditError::Other(format!("paste must fit entirely between Y {lo} and {hi}")));
+        }
+    }
     let target = op.target(sel).clamp_y(lo, hi);
     if target.min[1] > target.max[1] {
         return Ok((Report::default(), match w {
@@ -239,6 +339,7 @@ pub fn apply(w: &EditWorld, dim: u8, sel: Sel, op: &Op, cancel: &(dyn Fn() -> bo
             EditWorld::Bedrock(_) => Undo::Bedrock(Vec::new()),
         }));
     }
+    target.validate()?;
     match w {
         EditWorld::Bedrock(b) => bedrock::apply(b, dim, target, op, cancel),
         EditWorld::Java(j) => java::apply(j, dim, target, op, cancel),
@@ -247,8 +348,10 @@ pub fn apply(w: &EditWorld, dim: u8, sel: Sel, op: &Op, cancel: &(dyn Fn() -> bo
 
 /// Read a box into a volume (copy / export) and count its blocks.
 pub fn read(w: &EditWorld, dim: u8, sel: Sel, cancel: &(dyn Fn() -> bool + Sync)) -> Result<(Volume, Report)> {
+    check_dimension(dim)?;
     let (lo, hi) = y_range(dim);
     let sel = sel.clamp_y(lo, hi);
+    sel.check_copy()?;
     let vol = match w {
         EditWorld::Bedrock(b) => bedrock::read(b, dim, sel, cancel)?,
         EditWorld::Java(j) => java::read(j, dim, sel, cancel)?,
@@ -256,7 +359,9 @@ pub fn read(w: &EditWorld, dim: u8, sel: Sel, cancel: &(dyn Fn() -> bool + Sync)
     let mut counts: std::collections::HashMap<&str, u64> = std::collections::HashMap::new();
     let mut per_entry = vec![0u64; vol.palette.len()];
     for &i in &vol.idx {
-        per_entry[i as usize] += 1;
+        if i != Volume::SKIP {
+            per_entry[i as usize] += 1;
+        }
     }
     for (b, n) in vol.palette.iter().zip(per_entry) {
         if n > 0 {
@@ -265,27 +370,52 @@ pub fn read(w: &EditWorld, dim: u8, sel: Sel, cancel: &(dyn Fn() -> bool + Sync)
     }
     let mut counts: Vec<(String, u64)> = counts.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
     counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-    let report = Report { counts, chunks: sel.chunks().count(), ..Default::default() };
+    // A missing chunk has a SKIP marker at every selected position.
+    let [sx, _, sz] = sel.size();
+    let missing_chunks = sel.chunks().filter(|&(cx, cz)| {
+        let x = (cx * 16 - sel.min[0]).max(0);
+        let z = (cz * 16 - sel.min[2]).max(0);
+        debug_assert!(x < sx && z < sz);
+        vol.idx[(z * sx + x) as usize] == Volume::SKIP
+    }).count();
+    let report = Report { counts, chunks: sel.chunks().count() - missing_chunks, missing_chunks, ..Default::default() };
     Ok((vol, report))
 }
 
 /// Revert an operation.
 pub fn undo(w: &EditWorld, u: &Undo) -> Result<()> {
-    match (w, u) {
-        (EditWorld::Bedrock(b), Undo::Bedrock(kv)) => {
-            let puts: Vec<(Vec<u8>, Vec<u8>)> = kv.iter().filter_map(|(k, v)| v.clone().map(|v| (k.clone(), v))).collect();
-            let dels: Vec<Vec<u8>> = kv.iter().filter(|(_, v)| v.is_none()).map(|(k, _)| k.clone()).collect();
-            b.raw_put_many(&puts)?;
-            b.raw_delete_many(&dels)?;
-            Ok(())
+    swap(w, u).map(drop)
+}
+
+/// Compact per-chunk change mask, one bit per cell. Used to remove
+/// orphaned block entities without hashing every changed position.
+struct Changed {
+    chunk: (i32, i32),
+    min_y: i32,
+    words: Vec<u64>,
+}
+
+impl Changed {
+    fn new(cx: i32, cz: i32, sel: Sel) -> Self {
+        Self { chunk: (cx, cz), min_y: sel.min[1], words: vec![0; sel.size()[1] as usize * 4] }
+    }
+
+    fn word(&self, x: i32, y: i32, z: i32) -> (usize, u64) {
+        let bit = ((z & 15) * 16 + (x & 15)) as usize;
+        (((y as i64 - self.min_y as i64) * 4) as usize + (bit / 64), 1 << (bit % 64))
+    }
+
+    fn insert(&mut self, x: i32, y: i32, z: i32) {
+        let (i, mask) = self.word(x, y, z);
+        self.words[i] |= mask;
+    }
+
+    fn contains(&self, (x, y, z): (i32, i32, i32)) -> bool {
+        if self.chunk != (x.div_euclid(16), z.div_euclid(16)) || y < self.min_y {
+            return false;
         }
-        (EditWorld::Java(_), Undo::Java(files)) => {
-            for (path, bytes) in files {
-                java::write_atomic(path, bytes)?;
-            }
-            Ok(())
-        }
-        _ => Err(EditError::Other("undo data belongs to the other edition".into())),
+        let (i, mask) = self.word(x, y, z);
+        self.words.get(i).is_some_and(|w| w & mask != 0)
     }
 }
 
@@ -320,6 +450,20 @@ impl VolumeBuilder {
         self.vol.idx[i] = id;
     }
 
+    /// A source chunk absent from the world is unknown, even when the
+    /// user chooses to paste explicit air blocks.
+    fn missing(&mut self, sel: Sel, cx: i32, cz: i32) {
+        let [sx, sy, sz] = self.vol.size;
+        let x = cx * 16 - sel.min[0];
+        let z = cz * 16 - sel.min[2];
+        for y in 0..sy {
+            for row in z.max(0)..(z + 16).min(sz) {
+                let base = (y * sz + row) * sx;
+                self.vol.idx[(base + x.max(0)) as usize..(base + (x + 16).min(sx)) as usize].fill(Volume::SKIP);
+            }
+        }
+    }
+
     pub fn finish(self) -> Volume {
         self.vol
     }
@@ -339,6 +483,34 @@ mod tests {
         assert_eq!(c.len(), 3 * 3, "x chunks -2..=0, z chunks -1..=1");
         assert!(c.contains(&(-2, -1)) && c.contains(&(0, 1)));
         assert_eq!(s.clamp_y(64, 300).min[1], 64);
+    }
+
+    #[test]
+    fn absent_chunks_are_not_air() {
+        let sel = Sel::new([-3, 70, -2], [4, 71, 10]);
+        let mut v = VolumeBuilder::new(sel.size());
+        v.missing(sel, -1, 0);
+        let vol = v.finish();
+        assert_eq!(vol.at(0, 0, 2), None);
+        assert_eq!(vol.at(2, 1, 12), None);
+        assert!(vol.at(3, 0, 2).unwrap().is_air());
+        assert!(vol.at(0, 1, 1).unwrap().is_air());
+        assert!(check_dimension(3).is_err());
+    }
+
+    #[test]
+    fn bounds_and_input_validation() {
+        let sel = Sel::new([i32::MIN; 3], [i32::MAX; 3]);
+        assert_eq!(sel.volume(), u64::MAX);
+        assert!(sel.validate().is_err());
+        assert!(Sel::new([0; 3], [1000; 3]).check_copy().is_err());
+        assert!(Sel::new([0; 3], [4; 3]).clamp_y(12, 15).check_copy().is_err());
+        for s in ["", "[x=y]", "oak_log[axis]", "a[x=y,x=z]", "a[x=y", "a[x=]", "a[]", "a b"] {
+            assert!(Block::parse(s).is_err(), "{s}");
+        }
+        let b = Block::parse("mod:block[minecraft:cardinal_direction=west, active=1b]").unwrap();
+        assert_eq!(b.state.name, "mod:block");
+        assert_eq!(b.state.properties[0], ("active".into(), "1b".into()));
     }
 
     #[test]

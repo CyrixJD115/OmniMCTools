@@ -16,7 +16,7 @@ pub enum ConvertError {
     #[error("Java item stack carries both `tag` and `components` (mixed-era) and policy is Reject")]
     MixedEraStack,
 
-    #[error("bad item stack field `{field}`: {detail}")]
+    #[error("bad conversion field `{field}`: {detail}")]
     BadField {
         field: &'static str,
         detail: String,

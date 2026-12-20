@@ -50,6 +50,30 @@ pub fn java_palette_entry(entry: &Tag) -> Option<omt_world::BlockState> {
     }
 }
 
+/// Encode a section palette in the same format as the given Java release.
+/// A mixed palette must use compounds throughout because NBT lists are
+/// homogeneous. In 26.3 a property-less entry is wrapped under an empty key.
+pub fn java_palette(palette: &[omt_world::BlockState], data_version: u32) -> Tag {
+    let modern = data_version >= 5023;
+    if modern && palette.iter().all(|s| s.properties.is_empty()) {
+        return Tag::List(palette.iter().map(|s| Tag::String(s.name.clone())).collect());
+    }
+    Tag::List(palette.iter().map(|state| {
+        let (id, props) = match (modern, state.properties.is_empty()) {
+            (true, true) => ("", "properties"),
+            (true, false) => ("id", "properties"),
+            _ => ("Name", "Properties"),
+        };
+        let mut fields = vec![(id.to_string(), Tag::String(state.name.clone()))];
+        if !state.properties.is_empty() {
+            let values = state.properties.iter()
+                .map(|(k, v)| (k.clone(), Tag::String(v.clone()))).collect();
+            fields.push((props.to_string(), Tag::Compound(values)));
+        }
+        Tag::Compound(fields)
+    }).collect())
+}
+
 /// Directory layout per dimension inside a Java world folder — the classic
 /// 1.18–1.25 era shape. Used by writers that create Java target folders
 /// (the converter); readers go through [`JavaLayout`]-aware resolution.
@@ -173,7 +197,7 @@ pub struct JavaWorld {
 
 impl JavaWorld {
     pub fn open(root: &Path) -> WorldResult<Self> {
-        let bytes = std::fs::read(root.join("level.dat")).map_err(WorldError::Io)?;
+        let bytes = omt_nbt::document::read_bounded(&root.join("level.dat")).map_err(WorldError::Io)?;
         let (payload, _) = Container::decode(&bytes)
             .map_err(|e| WorldError::Corrupt { context: "level.dat container".into(), source: Box::new(e) })?;
         let level_dat = omt_nbt::read(&payload, ByteOrder::Big)
@@ -458,9 +482,12 @@ impl WorldStore for JavaWorld {
 
     fn read_raw(&self, node: &WorldNode) -> WorldResult<Vec<u8>> {
         match node {
-            WorldNode::LevelDat => std::fs::read(self.root.join("level.dat")).map_err(WorldError::Io),
+            WorldNode::LevelDat => omt_nbt::document::read_bounded(&self.root.join("level.dat")).map_err(WorldError::Io),
             WorldNode::PlayerFile(name) => {
-                std::fs::read(self.players_dir().join(format!("{name}.dat"))).map_err(WorldError::Io)
+                if name.is_empty() || name.contains(['/', '\\', ':']) || matches!(name.as_str(), "." | "..") {
+                    return Err(WorldError::NoSuchNode(node.clone()));
+                }
+                omt_nbt::document::read_bounded(&self.players_dir().join(format!("{name}.dat"))).map_err(WorldError::Io)
             }
             WorldNode::Chunk { dim, x, z } => match self.read_chunk_nbt(*dim, *x, *z)? {
                 Some(nbt) => Ok(omt_nbt::write(&nbt, ByteOrder::Big).map_err(|e| {

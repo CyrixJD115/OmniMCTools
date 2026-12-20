@@ -1,35 +1,23 @@
 name: Release
 
-# Native builds for all three platforms: Windows zip, Linux AppImage,
-# macOS universal .app bundle. Runs on `v*` tags (which also cuts a GitHub
-# Release) and on demand via workflow_dispatch (artifacts only).
-#
-# Packaging notes:
-# - Linux builds on ubuntu-22.04 for glibc 2.35 compatibility with older
-#   distributions; AppImage assembly uses linuxdeploy with
-#   `--appimage-extract-and-run` (no FUSE on CI runners).
-# - macOS produces a universal (x86_64 + arm64) build via lipo. The bundle
-#   is unsigned — first launch needs right-click → Open (Gatekeeper).
-# - The GUI (omt-gui) renders through wgpu: Linux users need working
-#   Vulkan/GL drivers; the `omt` CLI itself is dependency-free.
-#
-# Fixture-gated tests are #[ignore]d, so `cargo test --workspace` runs
-# cleanly here exactly as in ci.yml.
-
+# Dispatch builds and tests archives without publishing.
+# Only a v* tag push can reach the release job.
 on:
   push:
     tags: ['v*']
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_PROFILE_TEST_DEBUG: 0
+  CARGO_INCREMENTAL: 0
 
 jobs:
   windows:
-    name: windows — build / test / zip
+    name: Windows portable ZIP and per-user installer
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -41,31 +29,52 @@ jobs:
           prefix-key: release-windows
 
       - name: Build (release)
-        run: cargo build --release --workspace
+        run: cargo build --locked --release --workspace
 
       - name: Test
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
 
-      - name: Stage payload
+      - name: Install NSIS if needed
         shell: pwsh
         run: |
-          New-Item -ItemType Directory staging | Out-Null
-          Copy-Item target/release/omt.exe staging/
-          Copy-Item target/release/omt-gui.exe staging/
-          Copy-Item README.md, LICENSE staging/
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe")) {
+            choco install nsis --yes --no-progress
+          }
 
-      - name: Zip
+      - name: Package Windows
+        run: python packaging/package.py windows
+
+      - name: Test the portable archive, installer and uninstaller
         shell: pwsh
-        run: Compress-Archive -Path staging/* -DestinationPath OmniMCTools-windows-x64.zip
+        run: |
+          $base = "target\packages\OmniMCTools-windows-x64"
+          Expand-Archive -Path "$base.zip" -DestinationPath portable
+          $installed = Join-Path $env:LOCALAPPDATA "Programs\OmniMCTools"
+          $setup = Start-Process "$base-setup.exe" -ArgumentList '/S' -Wait -PassThru
+          if ($setup.ExitCode -ne 0) { throw "Installer failed" }
+          foreach ($name in 'omt.exe','omt-gui.exe','README.md','LICENSE','NOTICES.txt','omt.ico') {
+            $original = (Get-FileHash "portable\$name").Hash
+            if ((Get-FileHash "$installed\$name").Hash -ne $original) {
+              throw "Installed file differs from ZIP payload: $name"
+            }
+          }
+          & "$installed\omt.exe" roadmap --next
+          if ($LASTEXITCODE -ne 0) { throw "Installed CLI failed" }
+          $uninstall = Start-Process "$installed\Uninstall.exe" -ArgumentList '/S' -Wait -PassThru
+          if ($uninstall.ExitCode -ne 0 -or (Test-Path "$installed\omt.exe")) {
+            throw "Uninstall failed"
+          }
 
       - uses: actions/upload-artifact@v4
         with:
           name: OmniMCTools-windows-x64
-          path: OmniMCTools-windows-x64.zip
+          path: |
+            target/packages/OmniMCTools-windows-x64.zip
+            target/packages/OmniMCTools-windows-x64-setup.exe
           if-no-files-found: error
 
   linux-appimage:
-    name: linux — build / test / AppImage
+    name: Linux tarball and AppImage
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -77,49 +86,23 @@ jobs:
           prefix-key: release-linux
 
       - name: Build (release)
-        run: cargo build --release --workspace
+        run: cargo build --locked --release --workspace
 
       - name: Test
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
 
-      # libfuse2 lets the linuxdeploy/appimagetool AppImages execute directly
-      # — required because their runtime exposes the bundled mksquashfs et
-      # al. to PATH only under direct execution.
-      - name: Install AppImage runtime dependencies
-        run: sudo apt-get update && sudo apt-get install -y libfuse2
+      - name: Install desktop file validation tool
+        run: sudo apt-get update && sudo apt-get install -y desktop-file-utils
 
-      - name: Assemble AppDir
-        run: |
-          mkdir -p AppDir/usr/bin \
-            AppDir/usr/share/applications \
-            AppDir/usr/share/icons/hicolor/128x128/apps
-          install -m 755 target/release/omt AppDir/usr/bin/omt
-          install -m 755 target/release/omt-gui AppDir/usr/bin/omt-gui
-          install -m 644 packaging/linux/omt.desktop AppDir/usr/share/applications/omt.desktop
-          install -m 644 packaging/linux/omt.png AppDir/usr/share/icons/hicolor/128x128/apps/omt.png
-          install -m 644 packaging/linux/omt.png AppDir/omt.png
-          ln -sf omt.png AppDir/.DirIcon
-          install -m 644 README.md AppDir/usr/share/doc/README.md 2>/dev/null || true
-          install -m 644 LICENSE AppDir/usr/share/doc/LICENSE 2>/dev/null || true
-
-      - name: Download linuxdeploy
-        run: |
-          curl -fsSL -o linuxdeploy \
-            https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
-          chmod +x linuxdeploy
-
-      - name: Build AppImage
-        run: |
-          ARCH=x86_64 ./linuxdeploy --appdir AppDir --output appimage
-          mv omt-x86_64.AppImage OmniMCTools-linux-x86_64.AppImage
-
-      - name: Smoke-test the AppImage CLI
-        run: ./OmniMCTools-linux-x86_64.AppImage --version
+      - name: Build and test tarball and AppImage
+        run: python3 packaging/package.py linux
 
       - uses: actions/upload-artifact@v4
         with:
           name: OmniMCTools-linux-x86_64
-          path: OmniMCTools-linux-x86_64.AppImage
+          path: |
+            target/packages/OmniMCTools-linux-x86_64.tar.gz
+            target/packages/OmniMCTools-linux-x86_64.AppImage
           if-no-files-found: error
 
   macos:
@@ -138,11 +121,11 @@ jobs:
 
       - name: Build (release, both arches)
         run: |
-          cargo build --release --workspace --target x86_64-apple-darwin
-          cargo build --release --workspace --target aarch64-apple-darwin
+          cargo build --locked --release --workspace --target x86_64-apple-darwin
+          cargo build --locked --release --workspace --target aarch64-apple-darwin
 
       - name: Test (native arch)
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
 
       - name: Lipo universal binaries
         run: |
@@ -155,40 +138,23 @@ jobs:
           done
           lipo -info universal/omt
 
-      - name: Assemble app bundle
-        env:
-          VERSION: ${{ github.ref_name }}
+      - name: Package and verify ad-hoc signed universal app and CLI
         run: |
-          mkdir -p OmniMCTools.app/Contents/MacOS OmniMCTools.app/Contents/Resources
-          sed "s/@VERSION@/${VERSION#v}/" packaging/macos/Info.plist \
-            > OmniMCTools.app/Contents/Info.plist
-          install -m 755 universal/omt-gui OmniMCTools.app/Contents/MacOS/omt-gui
-          install -m 755 universal/omt OmniMCTools.app/Contents/MacOS/omt
-          install -m 644 packaging/linux/omt.png OmniMCTools.app/Contents/Resources/omt.png
-          install -m 644 README.md OmniMCTools.app/Contents/Resources/README.md
-          install -m 644 LICENSE OmniMCTools.app/Contents/Resources/LICENSE
-          # CLI alongside the bundle so a plain terminal works too.
-          mkdir -p payload
-          cp -R OmniMCTools.app payload/
-          install -m 755 universal/omt payload/omt
-
-      - name: Zip
-        run: |
-          mkdir -p payload-zip
-          ditto -c -k --keepParent OmniMCTools.app payload-zip/OmniMCTools.app
-          install -m 755 universal/omt payload-zip/omt
-          (cd payload-zip && zip -q -r ../OmniMCTools-macos-universal.zip OmniMCTools.app omt)
+          python3 packaging/package.py macos --bin-dir universal \
+            --asset-gen target/aarch64-apple-darwin/release/asset-gen
 
       - uses: actions/upload-artifact@v4
         with:
           name: OmniMCTools-macos-universal
-          path: OmniMCTools-macos-universal.zip
+          path: target/packages/OmniMCTools-macos-universal.zip
           if-no-files-found: error
 
   release:
     name: cut GitHub release
     needs: [windows, linux-appimage, macos]
-    if: startsWith(github.ref, 'refs/tags/')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -198,12 +164,17 @@ jobs:
 
       - name: Checksums
         working-directory: dist
-        run: sha256sum * > checksums.txt
+        run: |
+          sha256sum OmniMCTools-* > checksums.txt
+          test "$(wc -l < checksums.txt)" -eq 5
+          sha256sum --check checksums.txt
 
       - uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
           files: |
             dist/*.zip
+            dist/*.exe
+            dist/*.tar.gz
             dist/*.AppImage
             dist/checksums.txt

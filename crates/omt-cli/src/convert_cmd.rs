@@ -283,19 +283,24 @@ fn run_world(job: &WorldJob<'_>) -> Result<(), Box<dyn std::error::Error>> {
         EditionArg::Java => omt_world::Edition::Java,
         EditionArg::Bedrock => omt_world::Edition::Bedrock,
     };
+    if dst.try_exists()? {
+        return Err(format!("{} already exists. Choose a new destination.", dst.display()).into());
+    }
     // Archives in, archives out: work through workspaces.
     let src_ws = workspace::is_archive(src).then(|| Workspace::open(src, &workspace::default_base())).transpose()?;
     let src_root = src_ws.as_ref().map_or_else(|| src.to_path_buf(), |w| w.root().to_path_buf());
-    let out_dir = if workspace::is_archive(dst) { workspace::default_base().join(format!("convert-out-{}", std::process::id())) } else { dst.to_path_buf() };
+    let scratch = workspace::is_archive(dst)
+        .then(|| tempfile::Builder::new().prefix("omt-convert-").tempdir())
+        .transpose()?;
+    let out_dir = scratch.as_ref().map_or_else(|| dst.to_path_buf(), |dir| dir.path().join("world"));
     let started = std::time::Instant::now();
     let result = omt_convert::world::convert_world(&src_root, &out_dir, edition, &opts, &|m| eprintln!("{m}"));
     if let Some(ws) = src_ws {
         ws.discard()?;
     }
     let report = result?;
-    if out_dir != dst {
+    if scratch.is_some() {
         workspace::write_archive(&out_dir, dst)?;
-        std::fs::remove_dir_all(&out_dir)?;
     }
     for d in &report.dims {
         let name = omt_world::Dimension::from_id(d.dim).map(|x| x.name()).unwrap_or("?");

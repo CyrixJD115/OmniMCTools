@@ -12,6 +12,10 @@ use crate::{EditError, EditWorld, Result, Sel, Undo};
 /// Replace the block entities of chunk (`cx`, `cz`) with `list` (the
 /// complete new set). Errors when the chunk does not exist.
 pub fn set_block_entities(w: &EditWorld, dim: u8, cx: i32, cz: i32, list: &[Tag]) -> Result<Undo> {
+    crate::check_dimension(dim)?;
+    if cx.unsigned_abs() > 1_875_000 || cz.unsigned_abs() > 1_875_000 {
+        return Err(EditError::Other("chunk is outside the world border".into()));
+    }
     match w {
         EditWorld::Bedrock(b) => {
             let key = keys::chunk_record(cx, cz, dim, tag::BLOCK_ENTITIES);

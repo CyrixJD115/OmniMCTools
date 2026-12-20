@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.cyrixjd115.OmniMCTools</id>
+  <name>OmniMCTools</name>
+  <summary>Explore, convert and edit Minecraft Java and Bedrock worlds</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <launchable type="desktop-id">io.github.cyrixjd115.OmniMCTools.desktop</launchable>
+  <description>
+    <p>Browse saved worlds, inspect block data and explore terrain from above or in 3D.
+    Edit a workspace copy, review your changes and save a backup of the original world.</p>
+    <ul>
+      <li>Search NBT tags and edit player, block and entity data.</li>
+      <li>Convert between editions and review the conversion report.</li>
+      <li>Build shapes, paint biomes and export map images.</li>
+    </ul>
+  </description>
+  <url type="homepage">https://github.com/CyrixJD115/OmniMCTools</url>
+  <url type="bugtracker">https://github.com/CyrixJD115/OmniMCTools/issues</url>
+</component>

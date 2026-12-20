@@ -3,17 +3,21 @@
 //! next to the extension folders (`{ "order": […], "disabled": […] }`,
 //! written atomically). Unknown folders without a `main.lua` are ignored.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{host, Context, NbtStyleRun};
+use crate::{Context, NbtStyleRun, host};
 
 /// Per-package limits (sanity, not security — see the crate trust model).
+const MAX_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_ENTRIES: usize = 4096;
 const MAX_ENTRY_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
 
@@ -70,6 +74,9 @@ struct Config {
 /// pass) can invalidate.
 pub struct Manager {
     root: PathBuf,
+    // Serialize updates and rescans so a second operation cannot observe
+    // a package between the two directory renames.
+    changes: Mutex<()>,
     records: RwLock<Vec<ExtensionRecord>>,
     disabled: RwLock<BTreeSet<String>>,
     /// Master switch: when off, no extension runs at all (styles pass
@@ -96,6 +103,7 @@ impl Manager {
     pub fn open(root: impl Into<PathBuf>) -> Self {
         let mgr = Self {
             root: root.into(),
+            changes: Mutex::new(()),
             records: RwLock::new(Vec::new()),
             disabled: RwLock::new(BTreeSet::new()),
             master: AtomicBool::new(true),
@@ -134,6 +142,11 @@ impl Manager {
 
     /// Rescans the directory and re-applies saved ordering.
     pub fn reload(&self) {
+        let _change = self.changes.lock().unwrap_or_else(|e| e.into_inner());
+        self.reload_inner();
+    }
+
+    fn reload_inner(&self) {
         let cfg = std::fs::read_to_string(self.root.join("extensions.json"))
             .ok()
             .and_then(|t| serde_json::from_str::<Config>(&t).ok())
@@ -147,12 +160,24 @@ impl Manager {
                 if !lua && !native {
                     continue;
                 }
-                let Some(id) = e.file_name().to_str().map(str::to_string) else { continue };
+                let Some(id) = e.file_name().to_str().map(str::to_string) else {
+                    continue;
+                };
                 let manifest = std::fs::read_to_string(dir.join("manifest.json"))
                     .ok()
                     .and_then(|t| serde_json::from_str::<Manifest>(&t).ok())
-                    .unwrap_or(Manifest { name: id.clone(), version: String::new(), author: String::new(), description: String::new() });
-                records.push(ExtensionRecord { id, dir, manifest, native });
+                    .unwrap_or(Manifest {
+                        name: id.clone(),
+                        version: String::new(),
+                        author: String::new(),
+                        description: String::new(),
+                    });
+                records.push(ExtensionRecord {
+                    id,
+                    dir,
+                    manifest,
+                    native,
+                });
             }
         }
         // Saved order first (existing ids only), then any new folders.
@@ -176,26 +201,36 @@ impl Manager {
 
     /// Enabled ids in run order.
     pub fn enabled_ids(&self) -> Vec<String> {
-        read(&self.records).iter().filter(|r| self.is_enabled(&r.id)).map(|r| r.id.clone()).collect()
+        read(&self.records)
+            .iter()
+            .filter(|r| self.is_enabled(&r.id))
+            .map(|r| r.id.clone())
+            .collect()
     }
 
     pub fn set_enabled(&self, id: &str, on: bool) -> Result<(), ManagerError> {
-        {
-            let mut d = write(&self.disabled);
-            if on {
-                d.remove(id);
-            } else if read(&self.records).iter().any(|r| r.id == id) {
-                d.insert(id.to_string());
-            } else {
-                return Err(ManagerError::Other(format!("no extension {id:?}")));
-            }
+        let _change = self.changes.lock().unwrap_or_else(|e| e.into_inner());
+        let order = self.order();
+        if !order.iter().any(|r| r == id) {
+            return Err(ManagerError::Other(format!("no extension {id:?}")));
         }
-        self.save()
+        let mut disabled = read(&self.disabled).clone();
+        if on {
+            disabled.remove(id);
+        } else {
+            disabled.insert(id.to_string());
+        }
+        self.persist(&order, disabled)
+    }
+
+    fn order(&self) -> Vec<String> {
+        read(&self.records).iter().map(|r| r.id.clone()).collect()
     }
 
     /// Move `id` one slot up (−1) or down (+1) in the run order.
     pub fn reorder(&self, id: &str, delta: i32) -> Result<(), ManagerError> {
-        let mut order: Vec<String> = read(&self.records).iter().map(|r| r.id.clone()).collect();
+        let _change = self.changes.lock().unwrap_or_else(|e| e.into_inner());
+        let mut order = self.order();
         let Some(pos) = order.iter().position(|o| o == id) else {
             return Err(ManagerError::Other(format!("no extension {id:?}")));
         };
@@ -205,117 +240,237 @@ impl Manager {
         }
         let target = target as usize;
         order.swap(pos, target);
-        self.persist_order(&order)
+        let disabled = read(&self.disabled).clone();
+        self.persist(&order, disabled)
     }
 
     /// Deletes an extension's folder and config entries.
     pub fn remove(&self, id: &str) -> Result<(), ManagerError> {
-        let dir = read(&self.records).iter().find(|r| r.id == id).map(|r| r.dir.clone());
-        let Some(dir) = dir else {
+        let _change = self.changes.lock().unwrap_or_else(|e| e.into_inner());
+        let mut order = self.order();
+        let Some(index) = order.iter().position(|r| r == id) else {
             return Err(ManagerError::Other(format!("no extension {id:?}")));
         };
-        std::fs::remove_dir_all(dir)?;
-        self.reload();
-        self.save()
+        order.remove(index);
+        let mut disabled = read(&self.disabled).clone();
+        disabled.remove(id);
+        let temp = tempfile::tempdir_in(&self.root)?;
+        self.publish(temp, id, true, false, &order, disabled)
     }
 
-    fn persist_order(&self, order: &[String]) -> Result<(), ManagerError> {
-        // `reload` sorts by saved order, so persist then reload keeps state honest.
-        let disabled: Vec<String> = read(&self.disabled).iter().cloned().collect();
-        let cfg = Config { order: order.to_vec(), disabled };
-        let text = serde_json::to_string_pretty(&cfg).map_err(|e| ManagerError::Other(e.to_string()))?;
-        std::fs::create_dir_all(&self.root)?;
-        let tmp = self.root.join("extensions.json.tmp");
-        std::fs::write(&tmp, text)?;
-        std::fs::rename(tmp, self.root.join("extensions.json"))?;
-        self.reload();
+    fn persist(&self, order: &[String], disabled: BTreeSet<String>) -> Result<(), ManagerError> {
+        let cfg = Config {
+            order: order.to_vec(),
+            disabled: disabled.into_iter().collect(),
+        };
+        let text =
+            serde_json::to_string_pretty(&cfg).map_err(|e| ManagerError::Other(e.to_string()))?;
+        fs::create_dir_all(&self.root)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(&self.root)?;
+        tmp.write_all(text.as_bytes())?;
+        tmp.persist(self.root.join("extensions.json"))
+            .map_err(|e| e.error)?;
+        self.reload_inner();
         Ok(())
     }
 
-    fn save(&self) -> Result<(), ManagerError> {
-        let order: Vec<String> = read(&self.records).iter().map(|r| r.id.clone()).collect();
-        self.persist_order(&order)
+    /// The staging directory lives on the destination filesystem. Its nested
+    /// new and previous packages cannot be discovered as installed plugins.
+    fn publish(
+        &self,
+        staging: tempfile::TempDir,
+        id: &str,
+        had_previous: bool,
+        install: bool,
+        order: &[String],
+        disabled: BTreeSet<String>,
+    ) -> Result<(), ManagerError> {
+        let dir = self.root.join(id);
+        let fresh = staging.path().join("new");
+        let old = staging.path().join("old");
+        if had_previous {
+            fs::rename(&dir, &old)?;
+        }
+        let mut published = false;
+        let commit = (|| {
+            if install {
+                fs::rename(&fresh, &dir)?;
+                published = true;
+            }
+            self.persist(order, disabled)
+        })();
+        if let Err(err) = commit {
+            let rollback = (|| -> std::io::Result<()> {
+                if published {
+                    fs::rename(&dir, &fresh)?;
+                }
+                if had_previous {
+                    fs::rename(&old, &dir)?;
+                }
+                Ok(())
+            })();
+            if let Err(restore) = rollback {
+                let backup = staging.keep();
+                return Err(ManagerError::Other(format!(
+                    "{err}. Failed to restore {id}: {restore}. Recovery files kept in {}",
+                    backup.display()
+                )));
+            }
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Installs an extension from a `.zip` archive. The zip must carry
     /// `manifest.json` + `main.lua` either at its root or under a single
     /// top-level folder. Installing an existing id replaces it.
     pub fn install_zip(&self, zip_path: &Path) -> Result<String, ManagerError> {
-        let file = std::fs::File::open(zip_path)?;
-        let mut archive = zip::ZipArchive::new(file).map_err(|e| ManagerError::NotExtension(e.to_string()))?;
-        let names: Vec<String> = archive.file_names().map(str::to_string).collect();
-        let prefix = install_prefix(&names)?;        let mut files = Vec::new();
-        let mut total: u64 = 0;
-        for name in &names {
-            if name.ends_with('/') {
-                continue;
-            }
-            let rel = strip_prefix_dir(name, &prefix);
-            if rel.is_empty() {
-                continue;
-            }
-            ensure_safe_rel(rel)?;
-            let mut entry = archive.by_name(name).map_err(|e| ManagerError::NotExtension(e.to_string()))?;
-            if entry.is_dir() || entry.is_symlink() {
-                return Err(ManagerError::UnsafeEntry(name.clone()));
-            }
-            if entry.size() > MAX_ENTRY_BYTES {
-                return Err(ManagerError::UnsafeEntry(format!("{name} (too large)")));
-            }
-            total += entry.size();
-            if total > MAX_TOTAL_BYTES {
-                return Err(ManagerError::UnsafeEntry("archive exceeds size budget".into()));
-            }
-            let mut bytes = Vec::with_capacity(entry.size() as usize);
-            std::io::Read::read_to_end(&mut entry, &mut bytes)?;
-            files.push((rel.to_string(), bytes));
+        let file = File::open(zip_path)?;
+        if file.metadata()?.len() > MAX_ARCHIVE_BYTES {
+            return Err(ManagerError::UnsafeEntry(
+                "archive exceeds size budget".into(),
+            ));
         }
-        let manifest_src = files
-            .iter()
-            .find(|(p, _)| p == "manifest.json")
-            .map(|(_, b)| b.clone())
-            .ok_or_else(|| ManagerError::NotExtension("manifest.json missing".into()))?;
-        let manifest: Manifest =
-            serde_json::from_slice(&manifest_src).map_err(|e| ManagerError::Manifest(e.to_string()))?;
-        let id = id_from_name(&manifest.name)?;
-        self.install_files(&id, &files, Some(manifest))?;
+        let mut archive =
+            zip::ZipArchive::new(file).map_err(|e| ManagerError::NotExtension(e.to_string()))?;
+        if archive.len() > MAX_ENTRIES {
+            return Err(ManagerError::UnsafeEntry("too many entries".into()));
+        }
+        let names: Vec<_> = archive.file_names().collect();
+        let prefix = install_prefix(&names)?.to_owned();
+        let mut paths = PackagePaths::default();
+        let mut files = Vec::new();
+        let mut remaining = MAX_TOTAL_BYTES;
+        for index in 0..archive.len() {
+            let entry = archive
+                .by_index(index)
+                .map_err(|e| ManagerError::NotExtension(e.to_string()))?;
+            let name = entry.name();
+            if entry.is_symlink() {
+                return Err(ManagerError::UnsafeEntry(name.to_owned()));
+            }
+            paths.add(name.strip_suffix('/').unwrap_or(name), entry.is_dir())?;
+            if entry.is_dir() {
+                continue;
+            }
+            let rel = name
+                .strip_prefix(&prefix)
+                .ok_or_else(|| ManagerError::UnsafeEntry(name.to_owned()))?;
+            let rel = rel.to_owned();
+            let bytes = read_entry(&rel, entry.size(), &mut remaining, entry)?;
+            files.push((rel, bytes));
+        }
+
+        let manifest = parse_manifest(&files)?;
+        let main = package_file(&files, "main.lua")?;
+        // This built-in predates name-based ids. Match the shipped package
+        // exactly so a third-party Tick Clock keeps its own tick-clock id.
+        let id = if files.len() == 2
+            && main == include_bytes!("../assets/ticks-time/main.lua")
+            && manifest == parse_manifest(&example_files())?
+        {
+            "ticks-time".to_owned()
+        } else {
+            id_from_name(&manifest.name)?
+        };
+        self.install_validated(&id, &files, None, true)?;
         Ok(id)
     }
 
-    /// Installs `(relative path, bytes)` file sets (used by zip install and
-    /// the built-in example). Replaces an existing installation of `id`.
-    pub fn install_files(&self, id: &str, files: &[(String, Vec<u8>)], manifest: Option<Manifest>) -> Result<(), ManagerError> {
-        if !valid_id(id) {
-            return Err(ManagerError::BadId(id.to_string()));
+    /// Installs local file sets (e.g. the built-in example). A development
+    /// extension may start out broken, but updates must compile.
+    pub fn install_files(
+        &self,
+        id: &str,
+        files: &[(String, Vec<u8>)],
+        manifest: Option<Manifest>,
+    ) -> Result<(), ManagerError> {
+        if files.len() > MAX_ENTRIES {
+            return Err(ManagerError::UnsafeEntry("too many entries".into()));
         }
-        if !files.iter().any(|(p, _)| p == "main.lua") {
-            return Err(ManagerError::NotExtension("main.lua missing".into()));
+        let mut paths = PackagePaths::default();
+        let mut remaining = MAX_TOTAL_BYTES;
+        for (name, bytes) in files {
+            paths.add(name, false)?;
+            check_size(name, bytes.len() as u64, remaining)?;
+            remaining -= bytes.len() as u64;
         }
-        let manifest = match manifest {
-            Some(m) => m,
+        let generated = match manifest {
+            Some(m) => {
+                if m.name.trim().is_empty() {
+                    return Err(ManagerError::Manifest("empty name".into()));
+                }
+                if !files.iter().any(|(name, _)| name == "manifest.json") {
+                    paths.add("manifest.json", false)?;
+                }
+                let data = serde_json::to_vec_pretty(&m)
+                    .map_err(|e| ManagerError::Manifest(e.to_string()))?;
+                check_size("manifest.json", data.len() as u64, remaining)?;
+                Some(data)
+            }
             None => {
-                let src = files
-                    .iter()
-                    .find(|(p, _)| p == "manifest.json")
-                    .map(|(_, b)| b.clone())
-                    .ok_or_else(|| ManagerError::NotExtension("manifest.json missing".into()))?;
-                serde_json::from_slice(&src).map_err(|e| ManagerError::Manifest(e.to_string()))?
+                parse_manifest(files)?;
+                None
             }
         };
-        let dir = self.root.join(id);
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir)?;
-        for (rel, bytes) in files {
-            ensure_safe_rel(rel)?;
-            let dest = dir.join(rel);
-            if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(&dest, bytes)?;
+        self.install_validated(id, files, generated, false)
+    }
+
+    fn install_validated(
+        &self,
+        id: &str,
+        files: &[(String, Vec<u8>)],
+        generated: Option<Vec<u8>>,
+        from_zip: bool,
+    ) -> Result<(), ManagerError> {
+        if !valid_id(id) {
+            return Err(ManagerError::BadId(id.to_owned()));
         }
-        let _ = std::fs::write(dir.join("manifest.json"), serde_json::to_vec_pretty(&manifest).unwrap_or_default());
-        self.reload();
-        self.save()
+        let main = package_file(files, "main.lua")?;
+        let _change = self.changes.lock().unwrap_or_else(|e| e.into_inner());
+        fs::create_dir_all(&self.root)?;
+        let dir = self.root.join(id);
+        let existing = match fs::symlink_metadata(&dir) {
+            Ok(meta) => {
+                if !meta.is_dir()
+                    || !fs::symlink_metadata(dir.join("main.lua")).is_ok_and(|m| m.is_file())
+                    || native_lib(&dir).is_some()
+                {
+                    return Err(ManagerError::Other(format!(
+                        "{} is not a Lua package",
+                        dir.display()
+                    )));
+                }
+                true
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e.into()),
+        };
+        if existing || from_zip {
+            check_lua(main)?;
+        }
+        let staging = tempfile::tempdir_in(&self.root)?;
+        let fresh = staging.path().join("new");
+        fs::create_dir(&fresh)?;
+        for (name, bytes) in files {
+            if name == "manifest.json" && generated.is_some() {
+                continue;
+            }
+            let dest = fresh.join(name);
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            File::create_new(dest)?.write_all(bytes)?;
+        }
+        if let Some(data) = generated {
+            File::create_new(fresh.join("manifest.json"))?.write_all(&data)?;
+        }
+        let mut order = self.order();
+        if !order.iter().any(|s| s == id) {
+            order.push(id.to_owned());
+        }
+        let disabled = read(&self.disabled).clone();
+        self.publish(staging, id, existing, true, &order, disabled)
     }
 
     /// Runs all enabled extensions over one document (see [`crate::host`]).
@@ -342,37 +497,148 @@ impl Manager {
     }
 }
 
-/// `""` when `manifest.json` sits at the zip root, else the single top-level
-/// folder that contains it.
-fn install_prefix(names: &[String]) -> Result<String, ManagerError> {
-    if names.iter().any(|n| n == "manifest.json" || n == "main.lua") {
-        return Ok(String::new());
+/// The empty prefix for flat archives, otherwise the sole top-level folder
+/// including its trailing slash. Validate wrapper paths before stripping.
+fn install_prefix<'a>(names: &[&'a str]) -> Result<&'a str, ManagerError> {
+    if names.contains(&"manifest.json") || names.contains(&"main.lua") {
+        return Ok("");
     }
-    let tops: BTreeSet<String> = names.iter().filter_map(|n| n.split_once('/').map(|(top, _)| top.to_string())).collect();
-    if tops.len() == 1 {
-        let Some(top) = tops.into_iter().next() else { return Err(ManagerError::NotExtension("empty archive".into())) };
-        if names.iter().any(|n| n == &format!("{top}/manifest.json") || n == &format!("{top}/main.lua")) {
-            return Ok(top);
+    if let Some((first, _)) = names.first().and_then(|n| n.split_once('/')) {
+        let prefix = &names[0][..=first.len()];
+        if names.iter().all(|n| n.starts_with(prefix)) {
+            return Ok(prefix);
         }
     }
-    Err(ManagerError::NotExtension("manifest.json/main.lua not at the archive root".into()))
+    Err(ManagerError::NotExtension(
+        "expected one folder or a flat archive".into(),
+    ))
 }
 
-fn strip_prefix_dir<'a>(name: &'a str, prefix: &str) -> &'a str {
-    if prefix.is_empty() {
-        name
-    } else {
-        name.strip_prefix(&format!("{prefix}/")).unwrap_or(name)
+fn package_file<'a>(files: &'a [(String, Vec<u8>)], name: &str) -> Result<&'a [u8], ManagerError> {
+    files
+        .iter()
+        .find(|(n, _)| n == name)
+        .map(|(_, b)| b.as_slice())
+        .ok_or_else(|| ManagerError::NotExtension(format!("{name} missing")))
+}
+
+fn parse_manifest(files: &[(String, Vec<u8>)]) -> Result<Manifest, ManagerError> {
+    let m: Manifest = serde_json::from_slice(package_file(files, "manifest.json")?)
+        .map_err(|e| ManagerError::Manifest(e.to_string()))?;
+    if m.name.trim().is_empty() {
+        return Err(ManagerError::Manifest("empty name".into()));
     }
+    Ok(m)
 }
 
-fn ensure_safe_rel(rel: &str) -> Result<(), ManagerError> {
-    let path = Path::new(rel);
-    let clean = path.components().all(|c| matches!(c, std::path::Component::Normal(_)));
-    if clean && !rel.starts_with('/') && !rel.contains('\\') && !rel.contains(": ") {
+fn check_lua(main: &[u8]) -> Result<(), ManagerError> {
+    // Compile source only. Installing a package must never execute its code.
+    mlua::Lua::new()
+        .load(main)
+        .set_name("main.lua")
+        .set_mode(mlua::ChunkMode::Text)
+        .into_function()
+        .map_err(|e| ManagerError::NotExtension(e.to_string()))?;
+    Ok(())
+}
+
+fn check_size(name: &str, size: u64, remaining: u64) -> Result<(), ManagerError> {
+    if size > MAX_ENTRY_BYTES || size > remaining {
+        return Err(ManagerError::UnsafeEntry(format!(
+            "{name} exceeds size budget"
+        )));
+    }
+    Ok(())
+}
+
+fn read_entry(
+    name: &str,
+    size: u64,
+    remaining: &mut u64,
+    reader: impl Read,
+) -> Result<Vec<u8>, ManagerError> {
+    check_size(name, size, *remaining)?;
+    let mut bytes = Vec::new();
+    // One extra byte detects a lying central directory even with a full budget.
+    reader.take(size + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != size {
+        return Err(ManagerError::UnsafeEntry(format!("{name} size mismatch")));
+    }
+    *remaining -= bytes.len() as u64;
+    Ok(bytes)
+}
+
+fn reserved(component: &str) -> bool {
+    let stem = component
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"))
+        .is_some_and(|suffix| {
+            matches!(
+                suffix,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+}
+
+/// Validate archive names identically across platforms. Reserve every parent
+/// path too, so file/directory and case aliases fail in either entry order.
+#[derive(Default)]
+struct PackagePaths(BTreeMap<String, (String, Option<PackagePaths>)>);
+
+impl PackagePaths {
+    fn add(&mut self, name: &str, directory: bool) -> Result<(), ManagerError> {
+        let invalid = || ManagerError::UnsafeEntry(name.to_owned());
+        if name.len() > 1024
+            || name.split('/').count() > 32
+            || name
+                .chars()
+                .any(|c| c.is_control() || r#"\:<>"|?*"#.contains(c))
+        {
+            return Err(invalid());
+        }
+        // Keep one record per component instead of duplicating every prefix.
+        let mut parent = self;
+        let mut parts = name.split('/').peekable();
+        while let Some(piece) = parts.next() {
+            if piece.is_empty()
+                || piece.len() > 255
+                || piece.ends_with([' ', '.'])
+                || reserved(piece)
+            {
+                return Err(invalid());
+            }
+            let key = piece.to_uppercase();
+            if !directory && parts.peek().is_none() {
+                if key.ends_with(".SO")
+                    || key.ends_with(".DLL")
+                    || key.ends_with(".DYLIB")
+                    || key.contains(".SO.")
+                    || parent.0.contains_key(&key)
+                {
+                    return Err(invalid());
+                }
+                parent.0.insert(key, (piece.to_owned(), None));
+                break;
+            }
+            let (original, subdir) = parent
+                .0
+                .entry(key)
+                .or_insert_with(|| (piece.to_owned(), Some(Self::default())));
+            if original != piece {
+                return Err(invalid());
+            }
+            parent = subdir.as_mut().ok_or_else(invalid)?;
+        }
         Ok(())
-    } else {
-        Err(ManagerError::UnsafeEntry(rel.to_string()))
     }
 }
 
@@ -386,8 +652,13 @@ pub fn native_lib(dir: &std::path::Path) -> Option<PathBuf> {
         .map(|e| e.path())
         .filter(|p| {
             p.is_file()
-                && !p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with('.'))
-                && p.extension().and_then(|x| x.to_str()).is_some_and(|x| matches!(x, "so" | "dll" | "dylib"))
+                && !p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with('.'))
+                && p.extension()
+                    .and_then(|x| x.to_str())
+                    .is_some_and(|x| matches!(x, "so" | "dll" | "dylib"))
         })
         .collect();
     libs.sort();
@@ -395,7 +666,12 @@ pub fn native_lib(dir: &std::path::Path) -> Option<PathBuf> {
 }
 
 fn valid_id(id: &str) -> bool {
-    !id.is_empty() && id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_') && id.len() <= 64
+    !id.is_empty()
+        && id
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+        && id.len() <= 64
+        && !reserved(id)
 }
 
 fn id_from_name(name: &str) -> Result<String, ManagerError> {
@@ -424,117 +700,17 @@ fn id_from_name(name: &str) -> Result<String, ManagerError> {
 /// `assets/ticks-time/`): tick counters shown as in-game time.
 pub fn example_files() -> Vec<(String, Vec<u8>)> {
     vec![
-        ("manifest.json".into(), include_bytes!("../assets/ticks-time/manifest.json").to_vec()),
-        ("main.lua".into(), include_bytes!("../assets/ticks-time/main.lua").to_vec()),
+        (
+            "manifest.json".into(),
+            include_bytes!("../assets/ticks-time/manifest.json").to_vec(),
+        ),
+        (
+            "main.lua".into(),
+            include_bytes!("../assets/ticks-time/main.lua").to_vec(),
+        ),
     ]
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn tmp_root(tag: &str) -> PathBuf {
-        let p = std::env::temp_dir().join(format!("omt-script-mgr-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&p);
-        p
-    }
-
-    fn write_zip(path: &Path, entries: &[(&str, &str)]) {
-        let file = std::fs::File::create(path).unwrap();
-        let mut z = zip::ZipWriter::new(file);
-        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-        for (name, data) in entries {
-            z.start_file(*name, opts).unwrap();
-            std::io::Write::write_all(&mut z, data.as_bytes()).unwrap();
-        }
-        z.finish().unwrap();
-    }
-
-    #[test]
-    fn id_slugs() {
-        assert_eq!(id_from_name("Tick Clock").unwrap(), "tick-clock");
-        assert_eq!(id_from_name("A_B!").unwrap(), "a_b");
-        assert!(id_from_name("  ").is_err());
-    }
-
-    #[test]
-    fn install_toggle_order_remove() {
-        let root = tmp_root("full");
-        let mgr = Manager::open(&root);
-        mgr.install_files("a", &[("main.lua".into(), b"return {}".to_vec())], Some(Manifest { name: "A".into(), version: "1".into(), author: String::new(), description: String::new() })).unwrap();
-        mgr.install_files("b", &[("main.lua".into(), b"return {}".to_vec())], Some(Manifest { name: "B".into(), version: "1".into(), author: String::new(), description: String::new() })).unwrap();
-        assert_eq!(mgr.enabled_ids(), vec!["a", "b"]);
-
-        mgr.set_enabled("a", false).unwrap();
-        assert_eq!(mgr.enabled_ids(), vec!["b"]);
-        // Persisted: a fresh Manager sees the same state.
-        assert_eq!(Manager::open(&root).enabled_ids(), vec!["b"]);
-
-        mgr.set_enabled("a", true).unwrap();
-        mgr.reorder("b", -1).unwrap();
-        assert_eq!(mgr.enabled_ids(), vec!["b", "a"]);
-        assert_eq!(Manager::open(&root).enabled_ids(), vec!["b", "a"]);
-
-        // Reinstall replaces.
-        mgr.install_files("b", &[("main.lua".into(), b"return {1}".to_vec())], None).unwrap_err(); // manifest.json required
-        mgr.remove("b").unwrap();
-        assert_eq!(mgr.enabled_ids(), vec!["a"]);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn master_switch_gates_runs_and_bumps_revision() {
-        let root = tmp_root("master");
-        let mgr = Manager::open(&root);
-        mgr.install_files("a", &[("main.lua".into(), b"return {}".to_vec())], Some(Manifest { name: "A".into(), version: String::new(), author: String::new(), description: String::new() })).unwrap();
-        assert!(mgr.master());
-        let before = mgr.revision();
-        mgr.set_master(false);
-        assert!(!mgr.master());
-        assert_eq!(mgr.revision(), before + 1, "toggle bumps revision so discoverers re-run");
-        // The styles pass short-circuits (an empty run, no Lua executed).
-        let ctx = crate::Context { file_type: 0, edition: crate::Edition::Java };
-        assert!(mgr.run("x.dat", &omt_nbt::Tag::Compound(Default::default()), &ctx).styles.is_empty());
-        mgr.set_master(true);
-        assert!(mgr.master());
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn zip_install_variants_and_safety() {
-        let root = tmp_root("zip");
-        std::fs::create_dir_all(&root).unwrap();
-        let mgr = Manager::open(&root);
-        let manifest = r#"{ "name": "Tick Clock", "version": "1.0", "author": "x", "description": "y" }"#;
-
-        let z1 = root.join("flat.zip");
-        write_zip(&z1, &[("manifest.json", manifest), ("main.lua", "return {}")]);
-        assert_eq!(mgr.install_zip(&z1).unwrap(), "tick-clock");
-
-        let z2 = root.join("nested.zip");
-        write_zip(&z2, &[("pkg/manifest.json", manifest), ("pkg/main.lua", "return {}"), ("pkg/lib/util.lua", "return 1")]);
-        assert_eq!(mgr.install_zip(&z2).unwrap(), "tick-clock");
-        assert!(mgr.root().join("tick-clock/lib/util.lua").is_file());
-
-        let z3 = root.join("evil.zip");
-        write_zip(&z3, &[("manifest.json", manifest), ("main.lua", "return {}"), ("../evil.lua", "x")]);
-        assert!(mgr.install_zip(&z3).is_err());
-        assert!(!root.parent().unwrap().join("evil.lua").exists());
-
-        let z4 = root.join("notext.zip");
-        write_zip(&z4, &[("a/b/manifest.json", manifest), ("a/b/main.lua", "return {}")]);
-        assert!(mgr.install_zip(&z4).is_err());
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn example_installs() {
-        let root = tmp_root("example");
-        let mgr = Manager::open(&root);
-        mgr.install_files("ticks-time", &example_files(), None).unwrap();
-        assert_eq!(mgr.enabled_ids(), vec!["ticks-time"]);
-        let rec = &mgr.records()[0];
-        assert_eq!(rec.manifest.name, "Tick Clock");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-}
+#[path = "manager_tests.rs"]
+mod tests;

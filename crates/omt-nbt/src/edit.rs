@@ -218,6 +218,10 @@ pub enum EditError {
     DuplicateKey { parent: TagPath, key: String },
     #[error("list index {index} out of range at {parent}")]
     IndexOutOfRange { parent: TagPath, index: usize },
+    #[error("cannot move a tag into itself or a descendant")]
+    RecursiveMove,
+    #[error("an NBT list at {0} cannot mix tag types")]
+    MixedList(TagPath),
     #[error("cannot {what} the root tag")]
     RootForbidden { what: &'static str },
     #[error("rename target missing: {key:?} under {parent}")]
@@ -240,6 +244,7 @@ pub enum EditOp {
     /// insert at destination. Old value carried.
     Move {
         from_parent: TagPath,
+        from_index: usize,
         key: String,
         to_parent: TagPath,
         to_key: String,
@@ -285,9 +290,8 @@ impl EditOp {
         value: Tag,
     ) -> Result<Self, EditError> {
         let p = parent.resolve(root).ok_or(EditError::BadParent(parent.clone()))?;
-        if let Tag::Compound(entries) = p
-            && entries.iter().any(|(k, _)| k == key)
-        {
+        let Tag::Compound(entries) = p else { return Err(EditError::BadParent(parent.clone())) };
+        if entries.iter().any(|(k, _)| k == key) {
             return Err(EditError::DuplicateKey { parent: parent.clone(), key: key.to_string() });
         }
         Ok(Self::Insert { parent: parent.clone(), key: key.to_string(), index: None, value })
@@ -301,13 +305,15 @@ impl EditOp {
         value: Tag,
     ) -> Result<Self, EditError> {
         let p = parent.resolve(root).ok_or(EditError::BadParent(parent.clone()))?;
-        if let Tag::List(items) = p
-            && let Some(i) = index
-            && i > items.len()
-        {
+        let Tag::List(items) = p else { return Err(EditError::BadParent(parent.clone())) };
+        let i = index.unwrap_or(items.len());
+        if i > items.len() {
             return Err(EditError::IndexOutOfRange { parent: parent.clone(), index: i });
         }
-        Ok(Self::Insert { parent: parent.clone(), key: String::new(), index, value })
+        if items.first().is_some_and(|t| t.id() != value.id()) {
+            return Err(EditError::MixedList(parent.clone()));
+        }
+        Ok(Self::Insert { parent: parent.clone(), key: String::new(), index: Some(i), value })
     }
 
     /// Prepare removal of one child, capturing its old value.
@@ -315,15 +321,14 @@ impl EditOp {
         let p = parent.resolve(root).ok_or(EditError::BadParent(parent.clone()))?;
         match (p, child) {
             (Tag::Compound(entries), ChildId::Key(k)) => {
-                let old = entries
+                let i = entries
                     .iter()
-                    .find(|(ek, _)| ek == k)
-                    .map(|(_, v)| v.clone())
+                    .position(|(ek, _)| ek == k)
                     .ok_or_else(|| EditError::RenameTargetMissing {
                         parent: parent.clone(),
                         key: k.clone(),
                     })?;
-                Ok(Self::Remove { parent: parent.clone(), key: k.clone(), index: None, old })
+                Ok(Self::Remove { parent: parent.clone(), key: k.clone(), index: Some(i), old: entries[i].1.clone() })
             }
             (Tag::List(items), ChildId::Index(i)) => {
                 let old = items.get(*i).ok_or(EditError::IndexOutOfRange {
@@ -345,36 +350,45 @@ impl EditOp {
         to_key: &str,
         to_index: Option<usize>,
     ) -> Result<Self, EditError> {
-        let remove = Self::prepare_remove(root, from_parent, child)?;
-        let EditOp::Remove { old, .. } = &remove else { unreachable!() };
-        // Validate the destination against the tree *before* removal.
-        let to = to_parent.resolve(root).ok_or(EditError::BadParent(to_parent.clone()))?;
-        match to {
+        let Self::Remove { old, index: Some(from_index), key, .. } =
+            Self::prepare_remove(root, from_parent, child)? else { unreachable!() };
+        let same = from_parent == to_parent;
+        let dest = to_parent.resolve(root).ok_or(EditError::BadParent(to_parent.clone()))?;
+        let i = match dest {
             Tag::Compound(entries) => {
                 if entries.iter().any(|(k, _)| k == to_key) {
                     return Err(EditError::DuplicateKey { parent: to_parent.clone(), key: to_key.to_string() });
                 }
+                entries.len() - usize::from(same)
             }
             Tag::List(items) => {
-                if let Some(i) = to_index
-                    && i > items.len()
-                {
+                if items.first().is_some_and(|t| t.id() != old.id()) {
+                    return Err(EditError::MixedList(to_parent.clone()));
+                }
+                let i = to_index.unwrap_or(items.len());
+                if i > items.len() {
                     return Err(EditError::IndexOutOfRange { parent: to_parent.clone(), index: i });
                 }
+                i.min(items.len() - usize::from(same))
             }
             _ => return Err(EditError::BadParent(to_parent.clone())),
-        }
-        let key = match child {
-            ChildId::Key(k) => k.clone(),
-            ChildId::Index(_) => String::new(),
         };
+        // The destination is addressed in the intermediate tree, after removal.
+        // Its path is also the source path of the inverse operation.
+        let mut dest_path = to_parent.clone();
+        if dest_path.0.starts_with(&from_parent.0)
+            && let Some(next) = dest_path.0.get_mut(from_parent.0.len())
+        {
+            match (next, child) {
+                (PathSeg::Key(a), ChildId::Key(b)) if a == b => return Err(EditError::RecursiveMove),
+                (PathSeg::Index(a), ChildId::Index(b)) if *a == *b => return Err(EditError::RecursiveMove),
+                (PathSeg::Index(a), ChildId::Index(b)) if *a > *b => *a -= 1,
+                _ => {}
+            }
+        }
         Ok(Self::Move {
-            from_parent: from_parent.clone(),
-            key,
-            to_parent: to_parent.clone(),
-            to_key: to_key.to_string(),
-            to_index,
-            old: old.clone(),
+            from_parent: from_parent.clone(), from_index, key,
+            to_parent: dest_path, to_key: to_key.to_string(), to_index: Some(i), old,
         })
     }
 
@@ -405,7 +419,14 @@ impl EditOp {
                 let p = parent.resolve_mut(root).ok_or(EditError::BadParent(parent.clone()))?;
                 match p {
                     Tag::Compound(entries) => {
-                        entries.push((key.clone(), value.clone()));
+                        if entries.iter().any(|(k, _)| k == key) {
+                            return Err(EditError::DuplicateKey { parent: parent.clone(), key: key.clone() });
+                        }
+                        let i = index.unwrap_or(entries.len());
+                        if i > entries.len() {
+                            return Err(EditError::IndexOutOfRange { parent: parent.clone(), index: i });
+                        }
+                        entries.insert(i, (key.clone(), value.clone()));
                         Ok(())
                     }
                     Tag::List(items) => {
@@ -443,33 +464,26 @@ impl EditOp {
                     _ => Err(EditError::BadParent(parent.clone())),
                 }
             }
-            Self::Move { from_parent, key, to_parent, to_key, to_index, .. } => {
-                // Remove from source.
-                let child = if key.is_empty() {
-                    ChildId::Index(to_index_or_zero(to_index))
-                } else {
-                    ChildId::Key(key.clone())
+            Self::Move { from_parent, from_index, key, to_parent, to_key, to_index, .. } => {
+                let child = match from_parent.resolve(root) {
+                    Some(Tag::List(_)) => ChildId::Index(*from_index),
+                    _ => ChildId::Key(key.clone()),
                 };
-                // The recorded source index is the *pre-move* index; recover it
-                // by locating the identical value when moving from a list.
                 let removed = Self::remove_source(root, from_parent, &child)?;
-                // Insert at destination.
-                let to = to_parent
-                    .resolve_mut(root)
-                    .ok_or(EditError::BadParent(to_parent.clone()))?;
-                match to {
-                    Tag::Compound(entries) => {
-                        entries.push((to_key.clone(), removed));
-                        Ok(())
+                let mut insert = Self::Insert {
+                    parent: to_parent.clone(), key: to_key.clone(), index: *to_index, value: removed,
+                };
+                if let Err(err) = insert.apply(root) {
+                    // A stale operation must not discard the original on failure.
+                    if let Self::Insert { parent, key: name, index, .. } = &mut insert {
+                        *parent = from_parent.clone();
+                        *name = key.clone();
+                        *index = Some(*from_index);
                     }
-                    Tag::List(items) => {
-                        let i = to_index.unwrap_or(items.len());
-                        let i = i.min(items.len());
-                        items.insert(i, removed);
-                        Ok(())
-                    }
-                    _ => Err(EditError::BadParent(to_parent.clone())),
+                    insert.apply(root)?;
+                    return Err(err);
                 }
+                Ok(())
             }
         }
     }
@@ -520,25 +534,12 @@ impl EditOp {
                 index: *index,
                 value: old.clone(),
             },
-            Self::Move { from_parent, key, to_parent, to_key, to_index, old } => {
-                // Inverse: remove from destination, restore at source.
-                Self::Move {
-                    from_parent: to_parent.clone(),
-                    key: to_key.clone(),
-                    to_parent: from_parent.clone(),
-                    to_key: key.clone(),
-                    to_index: None,
-                    old: old.clone(),
-                }
-                .normalized_inverse(source_child(key), to_parent, to_key, to_index)
+            Self::Move { from_parent, from_index, key, to_parent, to_key, to_index, old } => Self::Move {
+                from_parent: to_parent.clone(), from_index: to_index.unwrap_or_default(),
+                key: to_key.clone(), to_parent: from_parent.clone(), to_key: key.clone(),
+                to_index: Some(*from_index), old: old.clone(),
             }
         }
-    }
-
-    fn normalized_inverse(self, _src: ChildId, _a: &TagPath, _b: &str, _c: &Option<usize>) -> Self {
-        // Placeholder kept simple: Move inversion is handled by apply()'s
-        // value-locating removal; see tests for semantics.
-        self
     }
 
     /// Path of the child this op primarily touches (for change highlighting).
@@ -571,31 +572,34 @@ impl EditOp {
     }
 }
 
-fn to_index_or_zero(i: &Option<usize>) -> usize {
-    i.unwrap_or(0)
-}
-
-fn source_child(key: &str) -> ChildId {
-    if key.is_empty() {
-        ChildId::Index(0)
-    } else {
-        ChildId::Key(key.to_string())
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Undo stack
-// ---------------------------------------------------------------------------
-
 /// Undo/redo history over one document's root tag.
 #[derive(Debug, Default)]
 pub struct UndoStack {
     applied: Vec<EditOp>,
     undone: Vec<EditOp>,
-    last_coalesce: Option<String>,
+    last_coalesce: Option<TagPath>,
+    next_revision: u64,
+    revisions: Vec<u64>,
 }
 
 impl UndoStack {
+    /// Identifies a history state even after undo followed by a different edit.
+    pub fn revision(&self) -> u64 {
+        self.applied.len().checked_sub(1).map_or(0, |i| self.revisions[i])
+    }
+
+    /// Remember a saved state without merging future keystrokes into it.
+    pub fn checkpoint(&mut self) -> u64 {
+        self.last_coalesce = None;
+        self.revision()
+    }
+
+    fn record_revision(&mut self) {
+        self.next_revision += 1;
+        self.revisions.truncate(self.applied.len() - 1);
+        self.revisions.push(self.next_revision);
+    }
+
     /// Prepare-and-push in one step (convenience for simple callers).
     pub fn edit<F>(&mut self, root: &mut Tag, make: F) -> Result<(), EditError>
     where
@@ -609,6 +613,7 @@ impl UndoStack {
     pub fn push(&mut self, op: EditOp, root: &mut Tag) -> Result<(), EditError> {
         op.apply(root)?;
         self.applied.push(op);
+        self.record_revision();
         self.undone.clear();
         self.last_coalesce = None;
         Ok(())
@@ -617,7 +622,7 @@ impl UndoStack {
     /// Push a SetValue, coalescing with the previous op when it targeted the
     /// same path (classic "typing = one undo step" behavior).
     pub fn push_set_coalescing(&mut self, path: &TagPath, new: Tag, root: &mut Tag) -> Result<(), EditError> {
-        let same_target = self.last_coalesce.as_deref() == Some(&path.to_string());
+        let same_target = self.last_coalesce.as_ref() == Some(path);
         if same_target
             && let Some(EditOp::SetValue { new: last_new, .. }) = self.applied.last_mut()
         {
@@ -626,11 +631,12 @@ impl UndoStack {
                 .ok_or(EditError::NoSuchPath(path.clone()))?;
             *slot = new.clone();
             *last_new = new;
+            self.record_revision();
             return Ok(());
         }
         let op = EditOp::prepare_set(root, path, new)?;
         self.push(op, root)?;
-        self.last_coalesce = Some(path.to_string());
+        self.last_coalesce = Some(path.clone());
         Ok(())
     }
 
@@ -639,7 +645,10 @@ impl UndoStack {
             return Ok(false);
         };
         let inverse = op.invert();
-        inverse.apply(root)?;
+        if let Err(e) = inverse.apply(root) {
+            self.applied.push(op);
+            return Err(e);
+        }
         self.undone.push(op);
         self.last_coalesce = None;
         Ok(true)
@@ -649,7 +658,10 @@ impl UndoStack {
         let Some(op) = self.undone.pop() else {
             return Ok(false);
         };
-        op.apply(root)?;
+        if let Err(e) = op.apply(root) {
+            self.undone.push(op);
+            return Err(e);
+        }
         self.applied.push(op);
         self.last_coalesce = None;
         Ok(true)
@@ -671,6 +683,7 @@ impl UndoStack {
 
     pub fn clear(&mut self) {
         self.applied.clear();
+        self.revisions.clear();
         self.undone.clear();
         self.last_coalesce = None;
     }

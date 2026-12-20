@@ -46,7 +46,20 @@ fn install_plugin(mgr: &Manager, path: &std::path::Path) -> Result<String, Strin
     let id = if id.is_empty() { "plugin".to_string() } else { id };
     let dir = mgr.root().join(&id);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    std::fs::copy(path, dir.join(path.file_name().unwrap_or_default())).map_err(|e| e.to_string())?;
+    if dir.is_symlink() || dir.join("main.lua").exists() {
+        return Err(format!("The name {id} is already in use. Choose a different plugin name."));
+    }
+    let dest = dir.join(path.file_name().ok_or("Missing plugin file name")?);
+    if let Some(other) = omt_script::native_lib(&dir)
+        && other != dest
+    {
+        return Err(format!("{} already contains a different plugin", dir.display()));
+    }
+    let mut tmp = tempfile::NamedTempFile::new_in(&dir).map_err(|e| e.to_string())?;
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    std::io::copy(&mut file, &mut tmp).map_err(|e| e.to_string())?;
+    tmp.as_file().sync_all().map_err(|e| e.to_string())?;
+    tmp.persist(dest).map_err(|e| e.to_string())?;
     mgr.reload();
     mgr.set_enabled(&id, true).map_err(|e| e.to_string())?;
     Ok(id)
@@ -74,14 +87,22 @@ pub fn handle(mgr: &Manager, msg: &ExtMsg) -> (String, bool) {
             Err(e) => (format!("install failed: {e}"), false),
         },
         ExtMsg::InstallExample => {
-            let r = mgr
-                .install_files("ticks-time", &omt_script::example_files(), None)
-                .and_then(|()| mgr.set_enabled("ticks-time", true))
-                .and_then(|()| mgr.install_files("chest-explorer", &omt_extensions::example_files(), None))
-                .and_then(|()| mgr.set_enabled("chest-explorer", true));
-            match r {
-                Ok(()) => ("installed the built-in examples: Chest Explorer (tools in the sidebar, “Open as chest” in the NBT editor) and Tick Clock".into(), true),
-                Err(e) => (format!("could not install the examples: {e}"), false),
+            let mut changed = false;
+            for b in omt_extensions::builtins() {
+                // Existing examples can contain the user's own code.
+                if mgr.root().join(b.id).try_exists().unwrap_or(true) {
+                    continue;
+                }
+                let r = mgr.install_files(b.id, &(b.files)(), None).and_then(|()| mgr.set_enabled(b.id, true));
+                if let Err(e) = r {
+                    return (format!("Could not install {} ({e})", b.name), changed);
+                }
+                changed = true;
+            }
+            if changed {
+                ("Installed the missing examples".into(), true)
+            } else {
+                ("Kept existing example files and preferences".into(), false)
             }
         }
         ExtMsg::Toggle(id) => {
@@ -152,17 +173,7 @@ pub fn handle(mgr: &Manager, msg: &ExtMsg) -> (String, bool) {
 }
 
 pub fn view<'a>(mgr: &'a Manager, extensions_on: bool, status: &'a str, hub: &'a crate::ext_tools::ExtHub) -> Element<'a, Message> {
-    // The description column takes the remaining width (so it wraps) and
-    // the buttons keep their natural size at the right edge.
-    let header = row![
-        column![
-            text("🧩 Extensions").size(22),
-            text("Lua extensions add tool tabs (with their own UI, world / NBT / item access), NBT editor actions, Map Viewer panels and NBT editor row annotations. Extensions run with full trust — install only from sources you trust.")
-                .size(12)
-                .color(style::muted()),
-        ]
-        .spacing(4)
-        .width(Length::FillPortion(1)),
+    let actions = row![
         button(text("Install from .zip…").size(13))
             .on_press(Message::Ext(ExtMsg::PickZip))
             .style(style::button_style(Btn::Primary))
@@ -178,7 +189,13 @@ pub fn view<'a>(mgr: &'a Manager, extensions_on: bool, status: &'a str, hub: &'a
         button(text("← Home").size(13)).on_press(Message::Ext(ExtMsg::Back)).style(style::button_style(Btn::Ghost)).padding([8, 12]),
     ]
     .spacing(8)
-    .align_y(iced::Alignment::Center);
+    .align_y(iced::Alignment::Center).wrap();
+    let header = column![
+        text("Extensions").size(22).font(style::BOLD),
+        text("Add tools, map panels and NBT actions with Lua or native plugins. Only install code you trust. It runs with your user permissions.")
+            .size(12).color(style::muted()),
+        actions,
+    ].spacing(8);
 
     // Master switch: nothing loads or runs when off (same switch as
     // Settings → General → Extensions).
@@ -186,12 +203,13 @@ pub fn view<'a>(mgr: &'a Manager, extensions_on: bool, status: &'a str, hub: &'a
         row![
             column![
                 text(if extensions_on { "Extensions are on" } else { "Extensions are off" }).size(14),
-                text("Off = no extension loads or runs at all — no tool tabs, NBT actions or row notes. Per-extension toggles below only apply while this is on.")
+                text("Turn off to pause all extensions and keep their settings.")
                     .size(11)
                     .color(style::muted()),
             ]
             .spacing(2)
             .width(Length::FillPortion(1)),
+            button(text("Copy catalog link").size(12)).on_press(Message::CopyCatalog).style(style::button_style(Btn::Ghost)),
             toggler(extensions_on).on_toggle(move |v| Message::Settings(crate::SettingsMsg::Extensions(v))).width(48),
         ]
         .spacing(12)
@@ -208,7 +226,7 @@ pub fn view<'a>(mgr: &'a Manager, extensions_on: bool, status: &'a str, hub: &'a
         list = list.push(container(
             column![
                 text("No extensions enabled yet.").size(14),
-                text("Turn on a built-in extension below, install a .zip with manifest.json + main.lua, or install the examples: Chest Explorer (find and open containers, player inventories, “Open as chest”) and Tick Clock (tick counters as in-game time).")
+                text("Choose a built-in tool below or install a Lua ZIP containing manifest.json and main.lua.")
                     .size(12)
                     .color(style::muted()),
             ]
@@ -236,7 +254,7 @@ pub fn view<'a>(mgr: &'a Manager, extensions_on: bool, status: &'a str, hub: &'a
         text(status).size(12).color(style::accent())
     };
 
-    container(column![header, iced::widget::rule::horizontal(1.0), master, scrollable(list).height(Length::Fill), footer].spacing(14).padding(20))
+    container(column![scrollable(column![header, master, list].spacing(12)).height(Length::Fill), footer].spacing(10).padding(18))
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
@@ -303,8 +321,8 @@ fn ext_card<'a>(mgr: &'a Manager, rec: &omt_script::ExtensionRecord, i: usize, t
         title = title.push(text(meta).size(11).color(style::muted()));
     }
     let body = column![
-        provides.width(Length::Fill),
-        title,
+        title.wrap(),
+        provides.width(Length::Fill).wrap(),
         if rec.manifest.description.is_empty() {
             text(rec.id.clone()).size(12).color(style::muted())
         } else {
@@ -314,8 +332,9 @@ fn ext_card<'a>(mgr: &'a Manager, rec: &omt_script::ExtensionRecord, i: usize, t
     .spacing(3);
     let body = errors.into_iter().fold(body, |b, e| b.push(text(e.clone()).size(11).color(style::danger())));
     container(
-        row![
-            body.width(Length::FillPortion(1)),
+        column![
+            body.width(Length::Fill),
+            row![
             button(text(toggle_label).size(12)).on_press(Message::Ext(ExtMsg::Toggle(rec.id.clone()))).style(style::button_style(toggle_btn)).padding([5, 10]),
             button(text("▲").size(12))
                 .on_press_maybe((i > 0).then(|| Message::Ext(ExtMsg::Up(rec.id.clone()))))
@@ -329,7 +348,8 @@ fn ext_card<'a>(mgr: &'a Manager, rec: &omt_script::ExtensionRecord, i: usize, t
             button(text("Remove").size(12)).on_press(Message::Ext(ExtMsg::Remove(rec.id.clone()))).style(style::button_style(Btn::Danger)).padding([5, 10]),
         ]
         .spacing(8)
-        .align_y(iced::Alignment::Center),
+        .align_y(iced::Alignment::Center).wrap(),
+        ].spacing(8),
     )
     .padding(10)
     .style(style::card())
@@ -340,6 +360,17 @@ fn ext_card<'a>(mgr: &'a Manager, rec: &omt_script::ExtensionRecord, i: usize, t
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installing_examples_preserves_local_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = Manager::open(dir.path());
+        assert!(handle(&mgr, &ExtMsg::InstallExample).1);
+        let path = dir.path().join("ticks-time/main.lua");
+        std::fs::write(&path, "-- customized").unwrap();
+        assert!(!handle(&mgr, &ExtMsg::InstallExample).1);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "-- customized");
+    }
 
     fn tmp_root(tag: &str) -> std::path::PathBuf {
         let p = std::env::temp_dir().join(format!("omt-gui-ext-page-{tag}-{}", std::process::id()));

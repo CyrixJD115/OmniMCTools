@@ -272,6 +272,8 @@ pub enum HostRequest {
     Biome { dim: u8, x: i32, y: i32, z: i32 },
     /// Highest non-air block Y in a column (surface), or none.
     Height { dim: u8, x: i32, z: i32 },
+    /// Count non-air blocks in the inclusive box by namespaced ID.
+    BlockCounts { dim: u8, a: [i32; 3], b: [i32; 3] },
     Players,
     Level,
     Chunks { dim: u8 },
@@ -296,6 +298,7 @@ pub enum HostResponse {
     Err { message: String },
     Bool { value: bool },
     Count { value: u64 },
+    BlockCounts { value: std::collections::BTreeMap<String, u64> },
     Text { value: Option<String> },
     Json { value: serde_json::Value },
     Containers { value: Vec<Container> },

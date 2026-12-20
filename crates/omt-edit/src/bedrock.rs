@@ -1,9 +1,9 @@
 //! Bedrock edits: subchunk payloads are decoded with the byte-faithful
 //! codec, block storage 0 is patched (palette NBT kept in sync, unused
 //! entries compacted, legal bit widths), re-encoded and written back in
-//! one LevelDB batch per chunk. Waterlogging (storage 1) is untouched.
+//! one LevelDB batch per edit. Waterlogging (storage 1) is untouched.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use omt_bedrock::BedrockWorld;
 use omt_bedrock::keys::{self, tag};
@@ -134,21 +134,25 @@ fn pos_of(t: &Tag) -> Option<(i32, i32, i32)> {
 }
 
 pub fn apply(w: &BedrockWorld, dim: u8, sel: Sel, op: &Op, cancel: &(dyn Fn() -> bool + Sync)) -> Result<(Report, Undo)> {
+    crate::check_dimension(dim)?;
+    sel.validate()?;
+    let mut writes = crate::history::Records::new();
     let air = Block::air();
     let mut report = Report::default();
     let mut undo: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
     let mut templates: HashMap<StateKey, Tag> = HashMap::new();
     let mut version = None;
+    let fallback = Some(omt_convert::RegistryRules::embedded().block_palette_version);
     for (cx, cz) in sel.chunks() {
         if cancel() {
-            break;
+            return Err(EditError::Cancelled);
         }
         if w.raw_get(&keys::version_key(cx, cz, dim))?.is_none() {
             report.missing_chunks += 1;
             continue;
         }
-        let mut puts: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-        let mut changed: HashSet<(i32, i32, i32)> = HashSet::new();
+        let before = writes.len();
+        let mut changed = crate::Changed::new(cx, cz, sel);
         let (x0, x1) = (sel.min[0].max(cx * 16), sel.max[0].min(cx * 16 + 15));
         let (z0, z1) = (sel.min[2].max(cz * 16), sel.max[2].min(cz * 16 + 15));
         for sy in sel.min[1].div_euclid(16)..=sel.max[1].div_euclid(16) {
@@ -159,54 +163,54 @@ pub fn apply(w: &BedrockWorld, dim: u8, sel: Sel, op: &Op, cancel: &(dyn Fn() ->
                 None => Subchunk { version: 9, y: sy as i8, storages: Vec::new() },
             };
             if sub.storages.is_empty() {
-                sub.storages.push(air_storage(version));
+                sub.storages.push(air_storage(version.or(fallback)));
             }
             for st in &sub.storages {
+                check_indices(st)?;
                 harvest(st, &mut templates, &mut version);
             }
             let st = &mut sub.storages[0];
             let mut idx = st.indices.clone().unwrap_or_else(|| vec![0; 4096]);
-            let mut decided: HashMap<u16, Option<u16>> = HashMap::new();
+            let mut decided = vec![None; st.palette.len()];
             let mut n = 0u64;
             let (y0, y1) = (sel.min[1].max(sy * 16), sel.max[1].min(sy * 16 + 15));
             for x in x0..=x1 {
                 for z in z0..=z1 {
                     for y in y0..=y1 {
                         let i = block_index_xzy((x - cx * 16) as usize, (y - sy * 16) as usize, (z - cz * 16) as usize);
+                        if !op.includes(x, y, z) {
+                            continue;
+                        }
                         let cur = idx[i];
-                        let new = match op {
-                            Op::Paste { .. } => {
-                                let b = op.decide(x, y, z, &st.palette[cur as usize], &air).cloned();
-                                b.map(|b| ensure(st, &b, &templates, version))
-                            }
-                            _ => match decided.get(&cur) {
-                                Some(d) => *d,
-                                None => {
-                                    let b = op.decide(x, y, z, &st.palette[cur as usize], &air).cloned();
-                                    let d = b.map(|b| ensure(st, &b, &templates, version));
-                                    decided.insert(cur, d);
-                                    d
-                                }
-                            },
+                        let mut choose = || {
+                            let b = op.decide(x, y, z, &st.palette[cur as usize], &air)?;
+                            Some(ensure(st, b, &templates, version.or(fallback)))
+                        };
+                        let new = if matches!(op, Op::Paste { .. }) {
+                            choose()
+                        } else {
+                            *decided[cur as usize].get_or_insert_with(choose)
                         };
                         if let Some(p) = new
                             && p != cur
                         {
                             idx[i] = p;
                             n += 1;
-                            changed.insert((x, y, z));
+                            if st.palette[cur as usize].name != st.palette[p as usize].name {
+                                changed.insert(x, y, z);
+                            }
                         }
                     }
                 }
             }
             if n > 0 {
                 compact(st, idx);
-                puts.push((key.clone(), sub.serialize()));
+                writes.push((key.clone(), Some(sub.serialize())));
                 undo.push((key, old));
                 report.changed += n;
             }
         }
-        if changed.is_empty() {
+        if writes.len() == before {
             continue;
         }
         report.chunks += 1;
@@ -214,31 +218,53 @@ pub fn apply(w: &BedrockWorld, dim: u8, sel: Sel, op: &Op, cancel: &(dyn Fn() ->
         if let Some(raw) = w.raw_get(&be_key)? {
             let roots = parse_roots(&raw)?;
             let before = roots.len();
-            let keep: Vec<Nbt> = roots.into_iter().filter(|n| pos_of(&n.tag).is_none_or(|p| !changed.contains(&p))).collect();
+            let keep: Vec<Nbt> = roots.into_iter().filter(|n| pos_of(&n.tag).is_none_or(|p| !changed.contains(p))).collect();
             if keep.len() != before {
                 report.block_entities_removed += before - keep.len();
                 undo.push((be_key.clone(), Some(raw)));
                 if keep.is_empty() {
-                    w.raw_delete_many(&[be_key])?;
+                    writes.push((be_key, None));
                 } else {
                     let mut out = Vec::new();
                     for n in &keep {
                         out.extend(omt_nbt::write(n, ByteOrder::Little).map_err(corrupt)?);
                     }
-                    puts.push((be_key, out));
+                    writes.push((be_key, Some(out)));
                 }
             }
         }
-        w.raw_put_many(&puts)?;
     }
+    if cancel() {
+        return Err(EditError::Cancelled);
+    }
+    w.raw_update(&writes)?;
     Ok((report, Undo::Bedrock(undo)))
 }
 
+fn check_indices(st: &SubchunkStorage) -> Result<()> {
+    if !(1..=4096).contains(&st.palette.len()) || st.indices.as_ref().is_some_and(|values|
+        values.len() != 4096 || values.iter().any(|&i| i as usize >= st.palette.len())) {
+        return Err(corrupt("invalid subchunk palette or block indices"));
+    }
+    Ok(())
+}
+
 pub fn read(w: &BedrockWorld, dim: u8, sel: Sel, cancel: &(dyn Fn() -> bool + Sync)) -> Result<Volume> {
+    crate::check_dimension(dim)?;
+    sel.check_copy()?;
     let mut vb = VolumeBuilder::new(sel.size());
     for (cx, cz) in sel.chunks() {
         if cancel() {
             return Err(EditError::Cancelled);
+        }
+        if w.raw_get(&keys::version_key(cx, cz, dim))?.is_none() {
+            if w.raw_get(&keys::chunk_record(cx, cz, dim, tag::LEGACY_TERRAIN))?.is_some() {
+                return Err(EditError::Other("copy requires a Bedrock world with subchunks".into()));
+            }
+            if w.raw_get(&keys::chunk_record(cx, cz, dim, tag::VERSION_OLD))?.is_none() {
+                vb.missing(sel, cx, cz);
+                continue;
+            }
         }
         let (x0, x1) = (sel.min[0].max(cx * 16), sel.max[0].min(cx * 16 + 15));
         let (z0, z1) = (sel.min[2].max(cz * 16), sel.max[2].min(cz * 16 + 15));
@@ -246,6 +272,7 @@ pub fn read(w: &BedrockWorld, dim: u8, sel: Sel, cancel: &(dyn Fn() -> bool + Sy
             let Some(raw) = w.raw_get(&keys::subchunk_key(cx, cz, dim, sy as i8))? else { continue };
             let sub = Subchunk::parse(&raw, Some(sy as i8)).map_err(corrupt)?;
             let Some(st) = sub.storages.first() else { continue };
+            check_indices(st)?;
             let mut ids: Vec<Option<u32>> = vec![None; st.palette.len()];
             let (y0, y1) = (sel.min[1].max(sy * 16), sel.max[1].min(sy * 16 + 15));
             for x in x0..=x1 {

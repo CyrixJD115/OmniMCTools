@@ -15,17 +15,46 @@ pub struct Args {
 }
 
 pub fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
-    let detected = detect(&args.world)?;
+    let path = if args.world.is_file() && args.world.file_name().is_some_and(|n| n == "level.dat") {
+        args.world.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."))
+    } else { &args.world };
+    let input = crate::WorldInput::open(path)?;
+    let source = if input.extracted.is_some() { "archive" } else { "folder" };
+    if omt_world::console::is_3ds(input.root()) || omt_world::console::is_wii_u(input.root()) {
+        let info = omt_world::console::inspect(input.root())?;
+        let dims: std::collections::BTreeMap<_,_> = info.chunks.iter().map(|(d,set)| (*d, set.len())).collect();
+        if args.json {
+            let value = serde_json::json!({
+                "edition": info.edition, "root": path, "name": info.name(),
+                "version": info.version, "seed": info.seed(), "read_only": true,
+                "files": info.files, "indexed_chunks": dims, "notes": info.notes,
+            });
+            println!("{}", serde_json::to_string_pretty(&value)?);
+        } else {
+            println!("{} Edition (read only) — {}",info.edition,info.name());
+            println!("Save version {} · {} files · {} indexed chunks",info.version,info.files,info.count());
+            if let Some(seed) = info.seed() { println!("Seed {seed}"); }
+            for (d,count) in dims { println!("Dimension {d} — {count} chunks"); }
+            for note in info.notes { eprintln!("{note}"); }
+        }
+        return Ok(());
+    }
+    let detected = detect(input.root())?;
+    let mut summary = WorldSummary::from_detected(&detected)?;
     if args.json {
-        let summary = WorldSummary::from_detected(&detected)?;
+        if input.extracted.is_some() {
+            summary.source = WorldSource::Archive;
+            summary.root = path.to_owned();
+            summary.icon = None;
+        }
         println!("{}", serde_json::to_string_pretty(&summary_json(&summary))?);
         return Ok(());
     }
 
     match &detected {
         omt_world::Detected::BedrockFolder { root, level_dat } => {
-            println!("edition          : Bedrock Edition (folder)");
-            println!("path             : {}", root.display());
+            println!("edition          : Bedrock Edition ({source})");
+            println!("path             : {}", path.display());
             println!("level name       : {}", level_dat.level_name().unwrap_or("(unnamed)"));
             println!("storage version  : {}", level_dat.storage_version);
             if let Some(v) = level_dat.last_opened_with_version() {
@@ -34,11 +63,7 @@ pub fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
             if let Some(v) = level_dat.minimum_compatible_client_version() {
                 println!("min client       : {}", fmt_ver(&v));
             }
-            print_common(
-                level_dat.game_type(),
-                level_dat.time_played(),
-                level_dat.spawn_xz(),
-            );
+            print_common(summary.gamemode, summary.time_played_seconds, summary.spawn);
             let db = root.join("db");
             if db.is_dir() {
                 let n_ldb = std::fs::read_dir(&db)?
@@ -49,16 +74,12 @@ pub fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         omt_world::Detected::JavaFolder { root, level_dat } => {
-            println!("edition          : Java Edition (folder)");
-            println!("path             : {}", root.display());
+            println!("edition          : Java Edition ({source})");
+            println!("path             : {}", path.display());
             let data = level_dat.tag.get("Data").unwrap_or(&level_dat.tag);
             println!("level name       : {}", data.get("LevelName").and_then(|t| t.as_str()).unwrap_or("(unnamed)"));
             println!("DataVersion      : {}", data.get("DataVersion").and_then(|t| t.as_i64()).unwrap_or(0));
-            print_common(
-                data.get("GameType").and_then(|t| t.as_i64()).map(|v| v as i32),
-                data.get("Time").and_then(|t| t.as_i64()),
-                omt_world::java_spawn_xz(data),
-            );
+            print_common(summary.gamemode, summary.time_played_seconds, summary.spawn);
             let layout = omt_java::store::JavaLayout::detect(root);
             let regions = omt_java::JavaWorld::open(root).ok().and_then(|w| w.dimension_dir(0));
             match regions {
@@ -72,13 +93,9 @@ pub fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
                 _ => println!("regions          : none (unexplored?)"),
             }
         }
-        omt_world::Detected::Archive(p) => {
-            println!("edition          : world archive (opened in full at M1)");
-            println!("path             : {}", p.display());
-        }
+        omt_world::Detected::Archive(_) => return Err("nested archives are unsupported".into()),
     }
 
-    let summary = WorldSummary::from_detected(&detected)?;
     if summary.below_floor {
         eprintln!(
             "warning: world is below the read floor ({}); browsing still works, writing is refused.",
@@ -93,7 +110,7 @@ fn print_common(gamemode: Option<i32>, time: Option<i64>, spawn: Option<(i32, i3
         println!("game mode        : {}", gamemode_name(gm));
     }
     if let Some(t) = time {
-        println!("time played      : {}s", t);
+        println!("world age        : {}s", t);
     }
     if let Some((x, z)) = spawn {
         println!("spawn            : {x}, {z}");

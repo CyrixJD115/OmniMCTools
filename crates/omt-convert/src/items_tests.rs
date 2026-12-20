@@ -85,7 +85,7 @@ fn loss_row_1_unknown_components_dropped_and_reported() {
     assert!(report.to_string().contains("no Bedrock mapping"));
     // The mapped sibling survives.
     assert_eq!(
-        out.get("display").and_then(|d| d.get("Name")).and_then(Tag::as_str),
+        out.get("tag").unwrap().get("display").and_then(|d| d.get("Name")).and_then(Tag::as_str),
         Some("\"Golden\"")
     );
 }
@@ -127,7 +127,7 @@ fn loss_row_3_mixed_era_resolves_by_policy() {
         java_stack_to_bedrock(&tag, &ItemConvertOpts::default()).unwrap()
     };
     assert_eq!(
-        out.get("display").and_then(|d| d.get("Name")).and_then(Tag::as_str),
+        out.get("tag").unwrap().get("display").and_then(|d| d.get("Name")).and_then(Tag::as_str),
         Some("new"),
         "PreferComponents keeps the components-era name"
     );
@@ -142,7 +142,7 @@ fn loss_row_3_mixed_era_resolves_by_policy() {
         java_stack_to_bedrock(&tag, &prefer_tag).unwrap()
     };
     assert_eq!(
-        out.get("display").and_then(|d| d.get("Name")).and_then(Tag::as_str),
+        out.get("tag").unwrap().get("display").and_then(|d| d.get("Name")).and_then(Tag::as_str),
         Some("old")
     );
     assert_eq!(report.count_with_kind(LossKind::MixedEra), 1);
@@ -175,7 +175,7 @@ fn enchantments_map_through_the_id_table() {
     )
     .unwrap();
     let (bedrock, report) = java_stack_to_bedrock(&java, &opts).unwrap();
-    let ench = bedrock.get("ench").and_then(Tag::as_list).unwrap();
+    let ench = bedrock.get("tag").unwrap().get("ench").and_then(Tag::as_list).unwrap();
     assert_eq!(ench.len(), 2);
     assert_eq!(ench[0].get("id"), Some(&Tag::Short(9)));
     assert_eq!(ench[0].get("lvl"), Some(&Tag::Short(5)));
@@ -187,7 +187,6 @@ fn enchantments_map_through_the_id_table() {
     let levels = java2
         .get("components")
         .and_then(|c| c.get("minecraft:enchantments"))
-        .and_then(|e| e.get("levels"))
         .unwrap();
     assert_eq!(levels.get("minecraft:sharpness"), Some(&Tag::Int(5)));
 }
@@ -196,14 +195,14 @@ fn enchantments_map_through_the_id_table() {
 fn unmapped_enchant_is_a_loss_not_a_guess() {
     let (out, report) = conv_to_bedrock(
         "{id: \"minecraft:pickaxe\", count: 1, components: {\
-          \"minecraft:enchantments\": {levels: {\"minecraft:efficiency\": 3}}}}",
+          \"minecraft:enchantments\": {levels: {\"minecraft:sweeping_edge\": 3}}}}",
     );
     assert!(
-        out.get("ench").is_none(),
+        out.get("tag").and_then(|t| t.get("ench")).is_none(),
         "unmapped enchant must not be fabricated"
     );
     assert_eq!(report.count_with_kind(LossKind::UnmappedId), 1);
-    assert!(report.to_string().contains("minecraft:efficiency"));
+    assert!(report.to_string().contains("minecraft:sweeping_edge"));
 }
 
 #[test]
@@ -211,9 +210,9 @@ fn legacy_enchantments_list_shape() {
     let (out, report) = conv_to_bedrock(
         "{id: \"minecraft:bow\", Count: 1b, tag: {Enchantments: [{id: \"minecraft:power\", lvl: 4s}]}}",
     );
-    // No id table by default -> unmapped loss, structure still verified.
-    assert_eq!(report.count_with_kind(LossKind::UnmappedId), 1);
-    assert!(out.get("ench").is_none());
+    assert!(report.is_clean(), "{report}");
+    let enchant = &out.get("tag").unwrap().get("ench").unwrap().as_list().unwrap()[0];
+    assert_eq!(enchant.get("id"), Some(&Tag::Short(19)));
 }
 
 // ---- custom name / lore ------------------------------------------------
@@ -230,7 +229,7 @@ fn custom_name_and_lore_round_trip_losslessly() {
     .unwrap();
     let (bedrock, r1) = java_stack_to_bedrock(&java, &ItemConvertOpts::default()).unwrap();
     assert!(r1.is_clean(), "{r1}");
-    let display = bedrock.get("display").unwrap();
+    let display = bedrock.get("tag").unwrap().get("display").unwrap();
     assert_eq!(display.get("Name").and_then(Tag::as_str), Some(name));
     assert_eq!(display.get("Lore").unwrap().as_list().unwrap().len(), 1);
 
@@ -261,11 +260,11 @@ fn legacy_display_name_and_lore_to_bedrock() {
         "{id: \"minecraft:chest\", Count: 1b, tag: {display: {Name: \"Quest Marker\", Lore: [\"line one\"]}}}",
     );
     assert_eq!(
-        out.get("display").and_then(|d| d.get("Name")).and_then(Tag::as_str),
+        out.get("tag").unwrap().get("display").and_then(|d| d.get("Name")).and_then(Tag::as_str),
         Some("Quest Marker")
     );
     assert_eq!(
-        out.get("display")
+        out.get("tag").unwrap().get("display")
             .and_then(|d| d.get("Lore"))
             .and_then(Tag::as_list)
             .unwrap()
@@ -285,9 +284,9 @@ fn written_book_content_maps_pages_title_author() {
             title: \"Diary\", author: \"Steve\", \
             pages: [{raw: \"page one\", filtered: \"page one\"}, {raw: \"page two\"}]}}}",
     );
-    assert_eq!(bedrock.get("title").and_then(Tag::as_str), Some("Diary"));
-    assert_eq!(bedrock.get("author").and_then(Tag::as_str), Some("Steve"));
-    let pages = bedrock.get("pages").and_then(Tag::as_list).unwrap();
+    assert_eq!(bedrock.get("tag").unwrap().get("title").and_then(Tag::as_str), Some("Diary"));
+    assert_eq!(bedrock.get("tag").unwrap().get("author").and_then(Tag::as_str), Some("Steve"));
+    let pages = bedrock.get("tag").unwrap().get("pages").and_then(Tag::as_list).unwrap();
     assert_eq!(pages.len(), 2);
     assert_eq!(pages[0].get("text").and_then(Tag::as_str), Some("page one"));
     // The filtered variant is an explicit loss (Bedrock has one text
@@ -317,7 +316,7 @@ fn legacy_book_pages_to_bedrock() {
         "{id: \"minecraft:writable_book\", Count: 1b, \
           tag: {pages: [\"a\", \"b\"], title: \"Notes\", author: \"Alex\"}}",
     );
-    let pages = out.get("pages").and_then(Tag::as_list).unwrap();
+    let pages = out.get("tag").unwrap().get("pages").and_then(Tag::as_list).unwrap();
     assert_eq!(pages.len(), 2);
     assert_eq!(pages[0].get("text").and_then(Tag::as_str), Some("a"));
     assert!(report.is_clean(), "{report}");
@@ -326,11 +325,11 @@ fn legacy_book_pages_to_bedrock() {
 // ---- slot --------------------------------------------------------------
 
 #[test]
-fn java_slot_is_reported_when_converting_to_bedrock() {
-    let (_, report) =
+fn java_slot_is_preserved_when_converting_to_bedrock() {
+    let (item, report) =
         conv_to_bedrock("{id: \"minecraft:apple\", count: 2, Slot: 5b}");
-    assert_eq!(report.count_with_kind(LossKind::FieldDropped), 1);
-    assert!(report.to_string().contains("Slot"));
+    assert!(report.is_clean(), "{report}");
+    assert_eq!(item.get("Slot"), Some(&Tag::Byte(5)));
 }
 
 // ---- round-trip smoke ----------------------------------------------------

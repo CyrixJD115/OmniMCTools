@@ -1,6 +1,5 @@
 //! SNBT rendering (the stringified-NBT syntax used by vanilla commands and
-//! data packs). Serialization only for now; the parser lands with the NBT
-//! editor in M2.
+//! data packs) and parsing for the editor and plugins.
 
 use crate::Tag;
 
@@ -250,9 +249,12 @@ impl<'a> Parser<'a> {
     }
 
     fn err(&self, message: impl Into<String>) -> SnbtError {
-        let consumed = &self.text[..self.pos.min(self.text.len())];
+        // An invalid escape may have consumed the leading byte of a UTF-8 character.
+        let mut pos = self.pos.min(self.text.len());
+        while !self.text.is_char_boundary(pos) { pos -= 1; }
+        let consumed = &self.text[..pos];
         let line = consumed.matches('\n').count() + 1;
-        let col = consumed.rfind('\n').map(|i| self.pos - i).unwrap_or(self.pos + 1);
+        let col = consumed.rsplit('\n').next().unwrap_or_default().chars().count() + 1;
         SnbtError { line, col, message: message.into() }
     }
 
@@ -283,139 +285,147 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// A full value.
+    /// Keep the parser stack on the heap. Nested pasted text and plugin
+    /// messages must obey the binary codec's depth and list constraints.
     fn value(&mut self) -> SnbtResult<Tag> {
-        match self.peek() {
-            Some(b'{') => self.compound(),
-            Some(b'[') => self.list_or_array(),
-            Some(b'"') => Ok(Tag::String(self.quoted_string()?)),
-            Some(b'\'') => Ok(Tag::String(self.quoted_string()?)),
-            _ => self.scalar(),
+        use std::collections::HashMap;
+        enum Frame {
+            Compound(Vec<(String, Tag)>, HashMap<String, usize>, String),
+            List(Vec<Tag>),
         }
-    }
 
-    fn compound(&mut self) -> SnbtResult<Tag> {
-        self.expect(b'{')?;
-        let mut entries: Vec<(String, Tag)> = Vec::new();
-        loop {
-            self.skip_ws();
-            match self.peek() {
-                Some(b'}') => {
-                    self.pos += 1;
-                    return Ok(Tag::Compound(entries));
-                }
-                Some(b'"') | Some(b'\'') => {
-                    let key = self.quoted_string()?;
-                    self.skip_ws();
-                    self.expect(b':')?;
-                    self.skip_ws();
-                    let value = self.value()?;
-                    self.upsert(&mut entries, key, value);
-                }
-                Some(_) => {
-                    let key = self.bareword("compound key");
-                    self.skip_ws();
-                    self.expect(b':')?;
-                    self.skip_ws();
-                    let value = self.value()?;
-                    self.upsert(&mut entries, key, value);
-                }
-                None => return Err(self.err("unterminated compound")),
+        let mut stack = Vec::new();
+        'value: loop {
+            if stack.len() >= usize::from(crate::MAX_DEPTH) {
+                return Err(self.err("NBT nesting exceeds 512 levels"));
             }
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => {
+            let mut value = match self.peek() {
+                Some(b'{') => {
                     self.pos += 1;
-                }
-                Some(b'}') => {}
-                _ => return Err(self.err("expected ',' or '}' in compound")),
-            }
-        }
-    }
-
-    /// Later duplicate keys win (matches vanilla command behavior).
-    fn upsert(&self, entries: &mut Vec<(String, Tag)>, key: String, value: Tag) {
-        if let Some(slot) = entries.iter_mut().find(|(k, _)| *k == key) {
-            slot.1 = value;
-        } else {
-            entries.push((key, value));
-        }
-    }
-
-    fn list_or_array(&mut self) -> SnbtResult<Tag> {
-        self.expect(b'[')?;
-        self.skip_ws();
-        // Typed array prefix: [B; …] [I; …] [L; …] (also tolerate lowercase).
-        if let Some(b) = self.peek()
-            && matches!(b, b'B' | b'I' | b'L' | b'b' | b'i' | b'l')
-        {
-            let save = self.pos;
-            let kind = b.to_ascii_uppercase();
-            self.pos += 1;
-            self.skip_ws();
-            if self.peek() == Some(b';') {
-                self.pos += 1;
-                self.skip_ws();
-                return self.typed_array(kind);
-            }
-            // Not an array marker — rewind (it was a bareword element).
-            self.pos = save;
-        }
-        let mut items = Vec::new();
-        loop {
-            self.skip_ws();
-            match self.peek() {
-                Some(b']') => {
-                    self.pos += 1;
-                    return Ok(Tag::List(items));
-                }
-                None => return Err(self.err("unterminated list")),
-                _ => {
-                    items.push(self.value()?);
                     self.skip_ws();
-                    match self.peek() {
-                        Some(b',') => {
-                            self.pos += 1;
-                        }
-                        Some(b']') => {}
-                        _ => return Err(self.err("expected ',' or ']' in list")),
+                    if self.peek() != Some(b'}') {
+                        stack.push(Frame::Compound(Vec::new(), HashMap::new(), self.key()?));
+                        continue;
+                    }
+                    self.pos += 1;
+                    Tag::Compound(Vec::new())
+                }
+                Some(b'[') => {
+                    self.pos += 1;
+                    self.skip_ws();
+                    if let Some(kind) = self.array_kind() {
+                        self.typed_array(kind)?
+                    } else if self.peek() == Some(b']') {
+                        self.pos += 1;
+                        Tag::List(Vec::new())
+                    } else {
+                        stack.push(Frame::List(Vec::new()));
+                        continue;
                     }
                 }
+                Some(b'"' | b'\'') => Tag::String(self.quoted_string()?),
+                _ => self.scalar()?,
+            };
+
+            while let Some(mut frame) = stack.pop() {
+                let close = match &mut frame {
+                    Frame::List(items) => {
+                        if items.first().is_some_and(|first| first.id() != value.id()) {
+                            return Err(self.err("list elements must share an NBT type"));
+                        }
+                        items.push(value);
+                        b']'
+                    }
+                    Frame::Compound(entries, positions, key) => {
+                        // Last duplicate wins, preserving the first key's position.
+                        let name = std::mem::take(key);
+                        if let Some(&i) = positions.get(&name) {
+                            entries[i].1 = value;
+                        } else {
+                            positions.insert(name.clone(), entries.len());
+                            entries.push((name, value));
+                        }
+                        b'}'
+                    }
+                };
+                self.skip_ws();
+                if self.peek() == Some(b',') {
+                    self.pos += 1;
+                    self.skip_ws();
+                    if self.peek() != Some(close) {
+                        if let Frame::Compound(_, _, key) = &mut frame {
+                            *key = self.key()?;
+                        }
+                        stack.push(frame);
+                        continue 'value;
+                    }
+                }
+                self.expect(close)?;
+                value = match frame {
+                    Frame::List(items) => Tag::List(items),
+                    Frame::Compound(entries, ..) => Tag::Compound(entries),
+                };
             }
+            return Ok(value);
+        }
+    }
+
+    fn key(&mut self) -> SnbtResult<String> {
+        let key = if matches!(self.peek(), Some(b'"' | b'\'')) {
+            self.quoted_string()?
+        } else {
+            let key = self.bareword("compound key");
+            if key.is_empty() {
+                return Err(self.err("expected a compound key"));
+            }
+            key
+        };
+        self.skip_ws();
+        self.expect(b':')?;
+        self.skip_ws();
+        Ok(key)
+    }
+
+    fn array_kind(&mut self) -> Option<u8> {
+        let b = self.peek()?.to_ascii_uppercase();
+        if !matches!(b, b'B' | b'I' | b'L') { return None; }
+        let save = self.pos;
+        self.pos += 1;
+        self.skip_ws();
+        if self.peek() == Some(b';') {
+            self.pos += 1;
+            Some(b)
+        } else {
+            self.pos = save;
+            None
         }
     }
 
     fn typed_array(&mut self, kind: u8) -> SnbtResult<Tag> {
-        let mut raw_numbers: Vec<Tag> = Vec::new();
-        loop {
-            self.skip_ws();
-            match self.peek() {
-                Some(b']') => {
-                    self.pos += 1;
-                    break;
-                }
-                None => return Err(self.err("unterminated array")),
-                _ => {
-                    raw_numbers.push(self.scalar()?);
-                    self.skip_ws();
-                    match self.peek() {
-                        Some(b',') => {
-                            self.pos += 1;
-                        }
-                        Some(b']') => {}
-                        _ => return Err(self.err("expected ',' or ']' in array")),
-                    }
-                }
+        let mut bytes = Vec::new();
+        let mut ints = Vec::new();
+        let mut longs = Vec::new();
+        self.skip_ws();
+        while self.peek() != Some(b']') {
+            let start = self.pos;
+            let invalid = "array element is not an integer in range";
+            let n = self.scalar()?.as_i64().ok_or_else(|| self.clone_position(start).err(invalid))?;
+            match kind {
+                b'B' => bytes.push(i8::try_from(n).map_err(|_| self.clone_position(start).err(invalid))?),
+                b'I' => ints.push(i32::try_from(n).map_err(|_| self.clone_position(start).err(invalid))?),
+                _ => longs.push(n),
             }
+            self.skip_ws();
+            if self.peek() != Some(b',') { break; }
+            self.pos += 1;
+            self.skip_ws();
         }
-        let numbers: Vec<&Tag> = raw_numbers.iter().collect();
-        match kind {
-            b'B' => Ok(Tag::ByteArray(
-                numbers.iter().map(|t| i8::from_snbt_number(t)).collect::<SnbtResult<_>>()?,
-            )),
-            b'I' => Ok(Tag::IntArray(numbers.iter().map(|t| i32::from_snbt_number(t)).collect::<SnbtResult<_>>()?)),
-            _ => Ok(Tag::LongArray(numbers.iter().map(|t| i64::from_snbt_number(t)).collect::<SnbtResult<_>>()?)),
-        }
+        self.expect(b']')?;
+        Ok(match kind {
+            b'B' => Tag::ByteArray(bytes),
+            b'I' => Tag::IntArray(ints),
+            _ => Tag::LongArray(longs),
+        })
     }
 
     fn quoted_string(&mut self) -> SnbtResult<String> {
@@ -524,34 +534,5 @@ pub(crate) fn parse_scalar(word: &str) -> Option<Tag> {
                 Some(Tag::String(word.to_string()))
             }
         }
-    }
-}
-
-trait FromSnbtNumber {
-    fn from_snbt_number(tag: &Tag) -> SnbtResult<Self>
-    where
-        Self: Sized;
-}
-
-impl FromSnbtNumber for i8 {
-    fn from_snbt_number(tag: &Tag) -> SnbtResult<Self> {
-        tag.as_i64()
-            .and_then(|v| i8::try_from(v).ok())
-            .ok_or_else(|| SnbtError { line: 0, col: 0, message: format!("array element {:?} is not a byte", crate::snbt::to_snbt(tag)) })
-    }
-}
-
-impl FromSnbtNumber for i32 {
-    fn from_snbt_number(tag: &Tag) -> SnbtResult<Self> {
-        tag.as_i64()
-            .and_then(|v| i32::try_from(v).ok())
-            .ok_or_else(|| SnbtError { line: 0, col: 0, message: format!("array element {:?} is not an int", crate::snbt::to_snbt(tag)) })
-    }
-}
-
-impl FromSnbtNumber for i64 {
-    fn from_snbt_number(tag: &Tag) -> SnbtResult<Self> {
-        tag.as_i64()
-            .ok_or_else(|| SnbtError { line: 0, col: 0, message: format!("array element {:?} is not a long", crate::snbt::to_snbt(tag)) })
     }
 }

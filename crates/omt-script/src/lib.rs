@@ -26,7 +26,7 @@ pub mod lua;
 mod manager;
 mod tag;
 
-pub use manager::{example_files, ExtensionRecord, Manifest, Manager};
+pub use manager::{example_files, native_lib, ExtensionRecord, Manifest, Manager};
 
 use std::collections::HashMap;
 

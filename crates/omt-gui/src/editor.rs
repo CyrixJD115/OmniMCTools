@@ -72,8 +72,9 @@ pub struct EditorTab {
     /// Set when a non-file document asked to be saved.
     pub pending_save: bool,
     pub undo: UndoStack,
-    /// `applied.len()` at last save; dirty when different.
-    saved_ops: usize,
+    /// Undo revision at last save, including branch identity.
+    saved_revision: u64,
+    search_revision: u64,
     pub title: String,
     expanded: HashSet<String>,
     pub selected: Option<TagPath>,
@@ -120,8 +121,8 @@ pub struct EditorTab {
 }
 
 impl EditorTab {
-    pub fn open(path: &Path) -> Result<Self, String> {
-        let doc = NbtDocument::load(path).map_err(|e| e.to_string())?;
+    pub fn open(path: &Path) -> Result<Self, omt_nbt::document::DocumentError> {
+        let doc = NbtDocument::load(path)?;
         let title = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -139,6 +140,7 @@ impl EditorTab {
             },
             nbt,
             bedrock_storage_version: 0,
+            padding: Vec::new(),
             list_hints: std::collections::BTreeMap::new(),
         };
         Self::with_doc(doc, title, sink)
@@ -150,7 +152,8 @@ impl EditorTab {
             sink,
             pending_save: false,
             undo: UndoStack::default(),
-            saved_ops: 0,
+            saved_revision: 0,
+            search_revision: 0,
             title,
             expanded: HashSet::from([String::new()]), // root expanded
             selected: None,
@@ -184,7 +187,7 @@ impl EditorTab {
     /// The owning session finished writing a pending save.
     pub fn mark_saved(&mut self, status: String) {
         self.pending_save = false;
-        self.saved_ops = self.undo.applied_ops().len();
+        self.saved_revision = self.undo.checkpoint();
         self.status = status;
     }
 
@@ -200,13 +203,10 @@ impl EditorTab {
     pub fn sink_bytes(&self) -> Result<Vec<u8>, String> {
         match &self.sink {
             Sink::BedrockSequence(_) | Sink::BedrockActors(_) => {
-                let entries = self.doc.root().get("entries").and_then(|t| t.as_list()).map(<[Tag]>::to_vec).unwrap_or_default();
+                let entries = self.sequence_entries()?;
                 let mut out = Vec::new();
                 for (i, e) in entries.iter().enumerate() {
-                    let nbt = omt_nbt::Nbt { name: String::new(), tag: e.clone() };
-                    let hints = self.entry_hints.get(i).cloned().unwrap_or_default();
-                    // Hints keep no-op saves byte-identical to the game's bytes.
-                    out.extend(omt_nbt::write_with_list_hints(&nbt, omt_nbt::ByteOrder::Little, &hints).map_err(|e| e.to_string())?);
+                    out.extend(self.entry_bytes(i, e)?);
                 }
                 Ok(out)
             }
@@ -214,8 +214,27 @@ impl EditorTab {
         }
     }
 
+    pub(crate) fn sequence_entries(&self) -> Result<&[Tag], String> {
+        let fields = self.doc.root().as_compound().ok_or("the sequence wrapper must be a compound")?;
+        if fields.len() != 1 || fields[0].0 != "entries" {
+            return Err("edit the entries list only, other wrapper fields cannot be saved".into());
+        }
+        let entries = fields[0].1.as_list().ok_or("the entries tag must be a list")?;
+        if entries.iter().any(|e| !matches!(e, Tag::Compound(_))) {
+            return Err("each entry must be an NBT compound".into());
+        }
+        Ok(entries)
+    }
+
+    pub(crate) fn entry_bytes(&self, index: usize, tag: &Tag) -> Result<Vec<u8>, String> {
+        let nbt = omt_nbt::Nbt { name: String::new(), tag: tag.clone() };
+        let empty = omt_nbt::ListHints::default();
+        let hints = self.entry_hints.get(index).unwrap_or(&empty);
+        omt_nbt::write_with_list_hints(&nbt, omt_nbt::ByteOrder::Little, hints).map_err(|e| e.to_string())
+    }
+
     pub fn is_dirty(&self) -> bool {
-        self.undo.applied_ops().len() != self.saved_ops
+        self.undo.revision() != self.saved_revision
     }
 
     pub fn can_undo(&self) -> bool {
@@ -257,7 +276,11 @@ impl EditorTab {
                 self.rebuild();
             }
             EditorMsg::Select(path) => {
-                self.selected = Some(path_of(&path));
+                let Ok(path) = path.parse::<TagPath>() else {
+                    self.status = "invalid tag path".into();
+                    return Vec::new();
+                };
+                self.selected = Some(path);
                 self.sync_inputs_to_selection();
                 self.rebuild();
             }
@@ -277,6 +300,7 @@ impl EditorTab {
                 match self.undo.undo(self.doc.root_mut()) {
                     Ok(true) => {
                         self.status = "undone".into();
+                        self.sync_inputs_to_selection();
                         self.rebuild();
                     }
                     Ok(false) => self.status = "nothing to undo".into(),
@@ -287,6 +311,7 @@ impl EditorTab {
                 match self.undo.redo(self.doc.root_mut()) {
                     Ok(true) => {
                         self.status = "redone".into();
+                        self.sync_inputs_to_selection();
                         self.rebuild();
                     }
                     Ok(false) => self.status = "nothing to redo".into(),
@@ -297,6 +322,9 @@ impl EditorTab {
             EditorMsg::SearchInput(text) => {
                 self.search_input = text;
                 self.run_search();
+                if let Some(hit) = self.search_hits.first().cloned() {
+                    self.reveal(&hit);
+                }
                 self.rebuild();
             }
             EditorMsg::SearchNext => {
@@ -331,21 +359,16 @@ impl EditorTab {
     }
 
     fn sync_inputs_to_selection(&mut self) {
-        if let Some(path) = self.selected.clone()
+        self.value_input.clear();
+        self.name_input.clear();
+        if let Some(path) = &self.selected
             && let Some(tag) = path.resolve(self.doc.root())
         {
-            match tag {
-                Tag::Compound(_) | Tag::List(_) => {
-                    self.value_input.clear();
-                    self.name_input = match path.last() {
-                        Some(omt_nbt::PathSeg::Key(k)) => k.clone(),
-                        Some(omt_nbt::PathSeg::Index(i)) => format!("[{i}]"),
-                        None => String::new(),
-                    };
-                }
-                scalar => {
-                    self.value_input = snbt::to_snbt(scalar);
-                }
+            if let Some(omt_nbt::PathSeg::Key(k)) = path.last() {
+                self.name_input.clone_from(k);
+            }
+            if !matches!(tag, Tag::Compound(_) | Tag::List(_)) {
+                self.value_input = snbt::to_snbt(tag);
             }
         }
     }
@@ -357,30 +380,14 @@ impl EditorTab {
         };
         match from_snbt(&self.value_input) {
             Ok(new) => {
-                let current_type = path.resolve(self.doc.root()).map(|t| t.id());
-                // Guard accidental type changes (SNBT can't always express the
-                // original width); keep the tag type when the parse widened.
-                let new = match current_type {
-                    Some(id) if id == new.id() => new,
-                    Some(_) => {
-                        // Type change is allowed but loudly reported.
-                        self.status = format!(
-                            "type changed {} → {}",
-                            path.resolve(self.doc.root()).unwrap().type_name(),
-                            new.type_name()
-                        );
-                        new
-                    }
-                    None => new,
-                };
+                let type_change = path.resolve(self.doc.root()).filter(|old| old.id() != new.id())
+                    .map(|old| format!("type changed {} → {}", old.type_name(), new.type_name()));
                 match self
                     .undo
                     .push_set_coalescing(&path, new, self.doc.root_mut())
                 {
                     Ok(()) => {
-                        if self.status.is_empty() {
-                            self.status = "value set".into();
-                        }
+                        self.status = type_change.unwrap_or_else(|| "value set".into());
                         self.rebuild();
                     }
                     Err(e) => self.status = format!("{e}"),
@@ -417,7 +424,7 @@ impl EditorTab {
     }
 
     fn commit_add_child(&mut self) {
-        let Some(path) = self.selected.clone().filter(|p| !p.is_root()) else {
+        let Some(path) = self.selected.clone() else {
             self.status = "select a compound first".into();
             return;
         };
@@ -430,9 +437,9 @@ impl EditorTab {
             self.status = "new tag name required".into();
             return;
         }
-        let value = match from_snbt(&self.add_value_input) {
-            Ok(v) if !self.add_value_input.trim().is_empty() => v,
-            Ok(_) => Tag::Byte(0),
+        let raw = self.add_value_input.trim();
+        let value = match from_snbt(if raw.is_empty() { "0b" } else { raw }) {
+            Ok(v) => v,
             Err(e) => {
                 self.status = format!("invalid SNBT value: {e}");
                 return;
@@ -459,9 +466,9 @@ impl EditorTab {
             self.status = "selected tag is not a list".into();
             return;
         }
-        let value = match from_snbt(&self.add_value_input) {
-            Ok(v) if !self.add_value_input.trim().is_empty() => v,
-            Ok(_) => Tag::Byte(0),
+        let raw = self.add_value_input.trim();
+        let value = match from_snbt(if raw.is_empty() { "0b" } else { raw }) {
+            Ok(v) => v,
             Err(e) => {
                 self.status = format!("invalid SNBT value: {e}");
                 return;
@@ -521,7 +528,11 @@ impl EditorTab {
             return;
         }
         let to = target as usize;
-        // Remove then insert at adjusted index.
+        if !parent.resolve(self.doc.root()).and_then(Tag::as_list).is_some_and(|v| to < v.len()) {
+            self.status = "already last".into();
+            return;
+        }
+        // The destination is the desired index after removal.
         let result = self.undo.edit(self.doc.root_mut(), |root| {
             EditOp::prepare_move(
                 root,
@@ -529,7 +540,7 @@ impl EditorTab {
                 &ChildId::Index(i),
                 &parent,
                 "",
-                Some(if delta < 0 { to } else { to + 1 }), // after removal the element shifts
+                Some(to),
             )
         });
         match result {
@@ -582,7 +593,7 @@ impl EditorTab {
         match self.doc.to_bytes() {
             Ok(_) => match self.doc.save() {
                 Ok(backup) => {
-                    self.saved_ops = self.undo.applied_ops().len();
+                    self.saved_revision = self.undo.checkpoint();
                     self.last_backup = backup.clone();
                     self.status = match backup {
                         Some(p) => format!("saved (backup at {})", p.display()),
@@ -596,6 +607,7 @@ impl EditorTab {
     }
 
     fn run_search(&mut self) {
+        self.search_revision = self.undo.revision();
         self.search_hits.clear();
         self.search_cursor = 0;
         let q = self.search_input.trim();
@@ -603,7 +615,6 @@ impl EditorTab {
             return;
         }
         let root = self.doc.root();
-        collect_hits(root, q, &mut TagPath::root(), &mut self.search_hits);
         collect_hits(root, q, &mut TagPath::root(), &mut self.search_hits);
         self.status = if self.search_hits.is_empty() {
             format!("no matches for {q:?}")
@@ -614,7 +625,7 @@ impl EditorTab {
 
     fn reveal(&mut self, path: &TagPath) {
         // Expand every ancestor.
-        for i in 1..=path.0.len() {
+        for i in 0..path.0.len() {
             let prefix = TagPath(path.0[..i].to_vec());
             self.expanded.insert(prefix.to_string());
         }
@@ -624,6 +635,11 @@ impl EditorTab {
 
     pub(crate) fn rebuild(&mut self) {
         self.refresh_extensions();
+        if !self.search_input.is_empty() && self.search_revision != self.undo.revision() {
+            let previous = std::mem::take(&mut self.status);
+            self.run_search();
+            self.status = previous;
+        }
         let changes: HashMap<String, ChangeKind> = self
             .undo
             .applied_ops()
@@ -661,12 +677,12 @@ impl EditorTab {
                 Tag::List(items) => (true, items.len()),
                 _ => (false, 0),
             };
-            let value_snbt = if is_container { None } else { Some(snbt::to_snbt(tag)) };
+            let value_snbt = crate::rows::value_preview(tag);
             ctx.rows.push(Row {
                 path: path.clone(),
                 depth,
                 label,
-                type_name: tag.type_name(),
+                kind: omt_nbt::TagId::from_id(tag.id()).expect("all NBT values have a tag id"),
                 value_snbt,
                 is_container,
                 child_count,
@@ -682,6 +698,7 @@ impl EditorTab {
             match tag {
                 Tag::Compound(entries) => {
                     for (k, v) in entries {
+                        if *ctx.truncated { break; }
                         path.push_key_mut(k.clone());
                         build(v, path, k.clone(), depth + 1, ctx);
                         path.pop();
@@ -689,6 +706,7 @@ impl EditorTab {
                 }
                 Tag::List(items) => {
                     for (i, v) in items.iter().enumerate() {
+                        if *ctx.truncated { break; }
                         path.push_index_mut(i);
                         build(v, path, format!("[{i}]"), depth + 1, ctx);
                         path.pop();
@@ -709,13 +727,26 @@ impl EditorTab {
             truncated: &mut truncated,
         };
         build(self.doc.root(), &mut path, "(root)".into(), 0, &mut ctx);
+        if *ctx.truncated && !ctx.rows.iter().any(|r| r.selected)
+            && let Some(mut selected) = self.selected.clone()
+            && let Some(tag) = selected.resolve(self.doc.root())
+        {
+            let label = match selected.last() {
+                Some(omt_nbt::PathSeg::Key(key)) => key.clone(),
+                Some(omt_nbt::PathSeg::Index(i)) => format!("[{i}]"),
+                None => "(root)".into(),
+            };
+            // Leave the main tree bounded. Only pin the selected tag, not
+            // the rest of a huge list, when the result lies after the cap.
+            ctx.rows.pop();
+            let depth = selected.0.len();
+            build(tag, &mut selected, label, depth, &mut ctx);
+        }
         self.rows = rows;
         self.truncated = truncated;
     }
 }
 
-fn path_of(s: &str) -> TagPath {
-    use std::str::FromStr;
-    TagPath::from_str(s).unwrap_or_default()
-}
-
+#[cfg(test)]
+#[path = "editor_tests.rs"]
+mod tests;

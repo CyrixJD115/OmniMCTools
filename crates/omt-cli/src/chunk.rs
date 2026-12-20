@@ -7,7 +7,9 @@ use omt_world::detect;
 #[derive(Debug, clap::Args)]
 pub struct Args {
     world: PathBuf,
+    #[arg(allow_negative_numbers = true)]
     x: i32,
+    #[arg(allow_negative_numbers = true)]
     z: i32,
 
     #[arg(long, default_value_t = 0)]
@@ -23,7 +25,8 @@ pub struct Args {
 }
 
 pub fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
-    let detected = detect(&args.world)?;
+    let input = crate::WorldInput::open(&args.world)?;
+    let detected = detect(input.root())?;
     let chunk = match &detected {
         omt_world::Detected::BedrockFolder { root, .. } => {
             let world = omt_bedrock::BedrockWorld::open_read_only(root)?;
@@ -34,11 +37,10 @@ pub fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
             use omt_world::WorldStore as _;
             world.read_chunk(args.dim, args.x, args.z)?
         }
-        _ => return Err("chunk dump supports world folders".into()),
+        _ => return Err("nested archives are unsupported".into()),
     };
     let Some(chunk) = chunk else {
-        eprintln!("chunk ({},{}) dim {} not present", args.x, args.z, args.dim);
-        std::process::exit(1);
+        return Err(format!("chunk ({},{}) dim {} not present", args.x, args.z, args.dim).into());
     };
 
     println!("chunk ({},{}) dim {}", chunk.x, chunk.z, chunk.dim);

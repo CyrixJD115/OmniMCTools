@@ -260,14 +260,17 @@ fn filters<'a>(l: &'a Library, worlds: &'a [WorldEntry]) -> Element<'a, Message>
 pub fn view<'a>(l: &'a Library, worlds: &'a [WorldEntry], s: &'a Settings, target: Option<App>, scanning: bool, opening: bool) -> Element<'a, Message> {
     let active = l.facets.active();
     let filter_label = if active > 0 { format!("Filters · {active}") } else { "Filters".into() };
-    let search = text_input("Search worlds…  (try e:bedrock played:<7d)", &l.query).on_input(|q| lib(LibMsg::Query(q))).padding([8, 12]).size(13).style(style::input()).width(Length::Fill);
+    let search = text_input("Search worlds…  (try e:bedrock played:<7d)", &l.query).id(iced::widget::Id::new("world-filters")).on_input(|q| lib(LibMsg::Query(q))).padding([8, 12]).size(13).style(style::input()).width(Length::Fill);
     let toolbar = row![
         search,
         button(row![assets::glyph(Glyph::Filter, style::fg(), 14.0), text(filter_label).size(12)].spacing(6).align_y(Alignment::Center))
             .padding([7, 12])
             .on_press(lib(LibMsg::ToggleFilters))
             .style(style::button_style(if l.show_filters || active > 0 { Btn::ChipOn } else { Btn::Standard })),
-        chip(if l.facets.favorites { "★ Starred".into() } else { "☆ Starred".into() }, l.facets.favorites, lib(LibMsg::Favorites)),
+        button(row![assets::icon(Icon::Star, 16.0), text("Starred").size(12)].spacing(6).align_y(Alignment::Center))
+            .padding([7, 12])
+            .on_press(lib(LibMsg::Favorites))
+            .style(style::button_style(if l.facets.favorites { Btn::ChipOn } else { Btn::Chip })),
         pick_list(SortBy::ALL.to_vec(), Some(s.library_sort), |o| lib(LibMsg::Sort(o))).text_size(12).padding([7, 10]),
         button(assets::glyph(Glyph::Grid, if s.library_grid { style::info() } else { style::muted() }, 14.0)).padding(7).on_press(lib(LibMsg::Grid(true))).style(style::button_style(Btn::Ghost)),
         button(assets::glyph(Glyph::List, if s.library_grid { style::muted() } else { style::info() }, 14.0)).padding(7).on_press(lib(LibMsg::Grid(false))).style(style::button_style(Btn::Ghost)),

@@ -23,7 +23,12 @@ pub use landscape::{Scene, fade_bottom, landscape, landscape_with, scene_for};
 
 /// The OmniMCTools wordmark ("OMNI" grass-green, "MCTOOLS" stone-white).
 pub fn wordmark(scale: u32) -> Image {
-    let green = TitleStyle { top: hex(0x9be86a), bottom: hex(0x3f8f2a), outline: hex(0x0f1a0c), shadow: [0, 0, 0, 110] };
+    wordmark_with(scale, hex(0x9be86a), hex(0x3f8f2a))
+}
+
+/// Recolor the first four letters to match an app palette.
+pub fn wordmark_with(scale: u32, top: Rgba, bottom: Rgba) -> Image {
+    let green = TitleStyle { top, bottom, outline: shade(bottom, 0.23), shadow: [0, 0, 0, 110] };
     let stone = TitleStyle { top: hex(0xffffff), bottom: hex(0xa9adb5), outline: hex(0x14161b), shadow: [0, 0, 0, 110] };
     let a = title("OMNI", scale, green);
     let b = title("MCTOOLS", scale, stone);

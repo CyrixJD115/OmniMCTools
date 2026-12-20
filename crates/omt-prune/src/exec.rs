@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use omt_bedrock::BedrockWorld;
 use omt_java::{JavaWorld, RegionFile};
-use omt_nbt::ByteOrder;
+use omt_java::region::RegionError;
 use omt_world::{Edition, WorldError};
 use rayon::prelude::*;
 use thiserror::Error;
@@ -31,6 +31,8 @@ pub enum PruneError {
         #[source]
         source: std::io::Error,
     },
+    #[error("region {path}: {source}")]
+    Region { path: PathBuf, source: RegionError },
     #[error("not a Minecraft world: {0}")]
     NotAWorld(String),
     #[error("{0}")]
@@ -49,7 +51,7 @@ pub struct ChunkInfo {
     pub x: i32,
     pub z: i32,
     /// `InhabitedTime` in ticks (Java); `None` on Bedrock or when the scan
-    /// was asked not to read chunk payloads.
+    /// was asked not to read chunk payloads or the value is unknown.
     pub inhabited: Option<i64>,
 }
 
@@ -164,14 +166,21 @@ impl PruneWorld {
             }
             Self::Java(w) => {
                 let mut report = PruneReport::default();
+                let mut changes = Vec::new();
+                let touched: HashSet<_> = doomed.iter().map(|(x, z)| (x.div_euclid(32), z.div_euclid(32))).collect();
                 for kind in ["region", "entities", "poi"] {
                     let Some(dir) = w.dimension_subdir(plan.dim, kind) else { continue };
-                    let part = prune_region_dir(&dir, &doomed)?;
+                    let part = stage_regions(&dir, &doomed, &touched, &mut changes)?;
                     if kind == "region" {
                         report.chunks_deleted = part.chunks_deleted;
                     }
                     report.files_rewritten += part.files_rewritten;
                     report.files_deleted += part.files_deleted;
+                }
+                // All affected region families must be readable and every
+                // replacement staged before the first destructive operation.
+                for change in changes {
+                    change.commit()?;
                 }
                 Ok(report)
             }
@@ -196,79 +205,170 @@ fn region_files(dir: &Path) -> PruneResult<Vec<(PathBuf, i32, i32)>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(io(dir)(e)),
     };
-    let mut out: Vec<_> = entries
-        .flatten()
-        .filter_map(|e| {
-            let p = e.path();
-            let (rx, rz) = RegionFile::coords_from_name(&p)?;
-            Some((p, rx, rz))
-        })
-        .collect();
+    let mut out = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(io(dir))?;
+        let p = entry.path();
+        if let Some((rx, rz)) = RegionFile::coords_from_name(&p) {
+            if !entry.file_type().map_err(io(&p))?.is_file() {
+                return Err(io(&p)(std::io::Error::other("expected a region file")));
+            }
+            out.push((p, rx, rz));
+        }
+    }
     out.sort();
     Ok(out)
 }
 
 fn scan_region(path: &Path, rx: i32, rz: i32, with_time: bool) -> PruneResult<Vec<ChunkInfo>> {
-    let bytes = std::fs::read(path).map_err(io(path))?;
-    let Ok(region) = RegionFile::from_bytes(path, &bytes) else {
-        return Ok(Vec::new()); // lenient: unreadable region lists nothing
+    // Geometry selections need only the 8 KiB header. For time selections
+    // read the payloads once per region, bounded for sparse or giant files.
+    let error = |source| PruneError::Region { path: path.to_owned(), source };
+    let bytes = if with_time && std::fs::metadata(path).map_err(io(path))?.len() <= 16 * 1024 * 1024 {
+        Some(std::fs::read(path).map_err(io(path))?)
+    } else {
+        None
     };
-    Ok(region
-        .chunk_coords(rx, rz)
-        .into_iter()
-        .map(|(x, z)| {
-            let inhabited = if with_time {
-                // A chunk that cannot be decoded reports 0 ticks — it was
-                // certainly never meaningfully inhabited.
-                Some(
-                    region
-                        .read_raw(&bytes, x, z)
-                        .ok()
-                        .and_then(|raw| omt_nbt::read(&raw, ByteOrder::Big).ok())
-                        .and_then(|n| n.tag.get("InhabitedTime").and_then(|t| t.as_i64()))
-                        .unwrap_or(0),
-                )
-            } else {
-                None
+    let region = match &bytes {
+        Some(b) => RegionFile::from_bytes(path, b),
+        None => RegionFile::open(path),
+    }.map_err(error)?;
+    Ok(region.chunk_coords(rx, rz).into_iter().map(|(x, z)| {
+        let inhabited = if with_time {
+            let chunk = match &bytes {
+                Some(b) => region.read_chunk(b, x, z),
+                None => region.read_chunk_from_file(x, z),
             };
-            ChunkInfo { x, z, inhabited }
-        })
-        .collect())
+            // Missing or unreadable time cannot be treated as zero. A
+            // time filter (including an inverted one) must skip this chunk.
+            chunk.ok().and_then(|n| {
+                n.tag.get("InhabitedTime").or_else(|| n.tag.get("Level")?.get("InhabitedTime"))?
+                    .as_i64().filter(|t| *t >= 0)
+            })
+        } else {
+            None
+        };
+        ChunkInfo { x, z, inhabited }
+    }).collect())
 }
 
-fn prune_region_dir(dir: &Path, doomed: &HashSet<(i32, i32)>) -> PruneResult<PruneReport> {
+struct RegionChange {
+    path: PathBuf,
+    replacement: Option<tempfile::TempPath>,
+    external: Vec<PathBuf>,
+}
+
+impl RegionChange {
+    fn commit(self) -> PruneResult<()> {
+        match self.replacement {
+            Some(tmp) => tmp.persist(&self.path).map_err(|e| io(&self.path)(e.error))?,
+            None => std::fs::remove_file(&self.path).map_err(io(&self.path))?,
+        }
+        // An interrupted replacement may leave unreferenced .mcc files.
+        // Never delete payloads that are still referenced by the old header.
+        for mcc in self.external {
+            match std::fs::remove_file(&mcc) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(io(&mcc)(e)),
+            }
+        }
+        Ok(())
+    }
+}
+
+fn stage_regions(
+    dir: &Path,
+    doomed: &HashSet<(i32, i32)>,
+    touched: &HashSet<(i32, i32)>,
+    changes: &mut Vec<RegionChange>,
+) -> PruneResult<PruneReport> {
+    use std::io::Write;
     let mut report = PruneReport::default();
     for (path, rx, rz) in region_files(dir)? {
-        // Skip regions the selection cannot touch without reading them.
-        let touches = (0..32).any(|lx| (0..32).any(|lz| doomed.contains(&(rx * 32 + lx, rz * 32 + lz))));
-        if !touches {
+        if !touched.contains(&(rx, rz)) {
             continue;
         }
         let bytes = std::fs::read(&path).map_err(io(&path))?;
-        let Ok(region) = RegionFile::from_bytes(&path, &bytes) else { continue };
+        let error = |source| PruneError::Region { path: path.clone(), source };
+        let region = RegionFile::from_bytes(&path, &bytes).map_err(error)?;
+        region.validate_for_rewrite(&bytes).map_err(error)?;
         let kept = region.retain(&bytes, rx, rz, |x, z| !doomed.contains(&(x, z)));
         if kept.removed.is_empty() {
             continue;
         }
         report.chunks_deleted += kept.removed.len();
-        for (x, z) in &kept.removed_external {
-            let mcc = dir.join(format!("c.{x}.{z}.mcc"));
-            if mcc.is_file() {
-                std::fs::remove_file(&mcc).map_err(io(&mcc))?;
-            }
-        }
-        match kept.image {
+        let external = kept.removed_external.iter().map(|(x,z)| dir.join(format!("c.{x}.{z}.mcc"))).collect();
+        let replacement = match kept.image {
             Some(image) => {
-                let tmp = path.with_extension("mca.omt_tmp");
-                std::fs::write(&tmp, &image).map_err(io(&tmp))?;
-                std::fs::rename(&tmp, &path).map_err(io(&path))?;
+                let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(io(&path))?;
+                tmp.write_all(&image).map_err(io(&path))?;
+                tmp.as_file().sync_all().map_err(io(&path))?;
                 report.files_rewritten += 1;
+                Some(tmp.into_temp_path())
             }
             None => {
-                std::fs::remove_file(&path).map_err(io(&path))?;
                 report.files_deleted += 1;
+                None
             }
-        }
+        };
+        changes.push(RegionChange { path, replacement, external });
     }
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use omt_java::RegionWriter;
+    use omt_nbt::{ByteOrder, Nbt};
+    use crate::{Layer, Shape, TimeOp};
+
+    fn raw(s: &str) -> Vec<u8> {
+        let tag = omt_nbt::snbt::from_snbt(s).unwrap();
+        omt_nbt::write(&Nbt { name: String::new(), tag }, ByteOrder::Big).unwrap()
+    }
+
+    #[test]
+    fn time_filters_never_assume_missing_or_damaged_chunks_are_new() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("r.0.0.mca");
+        let mut writer = RegionWriter::new();
+        writer.put(0, 0, raw("{InhabitedTime:0L}"), 0);
+        writer.put(1, 0, raw("{Level:{InhabitedTime:150L}}"), 0);
+        writer.put(2, 0, raw("{}"), 0);
+        writer.put(3, 0, vec![10, 0], 0);
+        std::fs::write(&path, writer.finish()).unwrap();
+        let headers = scan_region(&path, 0, 0, false).unwrap();
+        assert_eq!(headers.len(), 4);
+        assert!(headers.iter().all(|c| c.inhabited.is_none()));
+        let chunks = scan_region(&path, 0, 0, true).unwrap();
+        assert_eq!(chunks.iter().map(|c| c.inhabited).collect::<Vec<_>>(), vec![Some(0), Some(150), None, None]);
+        let layer = Layer::new(Shape::Time { op: TimeOp::Less, ticks: 100 });
+        for layer in [layer.clone(), layer.inverted()] {
+            assert_eq!(chunks.iter().filter(|c| layer.selects(c.x, c.z, c.inhabited)).count(), 1);
+        }
+    }
+
+    #[test]
+    fn corrupt_header_in_a_later_region_stops_deletion_before_any_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = RegionWriter::new();
+        writer.put(0, 0, raw("{}"), 0);
+        writer.put(1, 0, raw("{}"), 0);
+        let image = writer.finish();
+        let original = dir.path().join("r.0.0.mca");
+        std::fs::write(&original, &image).unwrap();
+        let mut corrupt = image.clone();
+        corrupt.copy_within(0..4, 4);
+        std::fs::write(dir.path().join("r.1.0.mca"), corrupt).unwrap();
+        let mut changes = Vec::new();
+        let doomed = HashSet::from([(0,0), (32,0)]);
+        let touched = HashSet::from([(0,0), (1,0)]);
+        assert!(stage_regions(dir.path(), &doomed, &touched, &mut changes).is_err());
+        assert_eq!(changes.len(), 1);
+        drop(changes);
+        assert_eq!(std::fs::read(original).unwrap(), image);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
 }

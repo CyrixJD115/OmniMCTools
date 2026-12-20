@@ -42,8 +42,11 @@ fn refuse_encrypted(root: &Path) -> WorldResult<()> {
 impl BedrockWorld {
     /// Open read-only — browsing, inspecting, converting. Never mutates.
     pub fn open_read_only(root: &Path) -> WorldResult<Self> {
+        if omt_world::console::is_3ds(root) {
+            return Err(WorldError::WriteRefused("Nintendo 3DS saves use CDB. Use read-only console inspection.".into()));
+        }
         refuse_encrypted(root)?;
-        let level_bytes = std::fs::read(root.join("level.dat"))
+        let level_bytes = omt_nbt::document::read_bounded(&root.join("level.dat"))
             .map_err(WorldError::Io)
             .map_err(|e| WorldError::Corrupt { context: "level.dat".into(), source: Box::new(e) })?;
         let level_dat = BedrockLevelDat::parse(&level_bytes)
@@ -154,8 +157,11 @@ impl BedrockWorld {
     /// Open writable — converter write paths (M3). Mutates the world: pair
     /// with the copy-on-open workflow (copy the world folder first).
     pub fn open_writable(root: &Path) -> WorldResult<Self> {
+        if omt_world::console::is_3ds(root) {
+            return Err(WorldError::WriteRefused("Nintendo 3DS saves use CDB. Use read-only console inspection.".into()));
+        }
         refuse_encrypted(root)?;
-        let level_bytes = std::fs::read(root.join("level.dat"))
+        let level_bytes = omt_nbt::document::read_bounded(&root.join("level.dat"))
             .map_err(WorldError::Io)
             .map_err(|e| WorldError::Corrupt { context: "level.dat".into(), source: Box::new(e) })?;
         let level_dat = BedrockLevelDat::parse(&level_bytes)
@@ -189,6 +195,24 @@ impl BedrockWorld {
         self.db()
             .write(batch, WriteOptions::default())
             .map_err(|e| WorldError::Store(format!("leveldb write: {e}")))
+    }
+
+    /// Commit related puts and deletions in a single LevelDB write batch.
+    /// An absent value means delete. A zero-length value is still a put.
+    pub fn raw_update(&self, changes: &[(Vec<u8>, Option<Vec<u8>>)]) -> WorldResult<()> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let mut batch = WriteBatch::new();
+        for (key, value) in changes {
+            match value {
+                Some(value) => batch.put(key.clone(), value.clone()),
+                None => batch.delete(key.clone()),
+            };
+        }
+        self.db()
+            .write(batch, WriteOptions::default())
+            .map_err(|e| WorldError::Store(format!("leveldb update: {e}")))
     }
 
     fn get(&self, key: &[u8]) -> WorldResult<Option<Vec<u8>>> {
@@ -288,6 +312,15 @@ impl BedrockWorld {
 
     /// Decode a column from its raw records (no database access).
     pub fn decode_column(dim: u8, x: i32, z: i32, cols: &ColumnRecords) -> WorldResult<Option<Chunk>> {
+        Self::decode_column_with_layers(dim, x, z, cols, |_, _| {})
+    }
+
+    /// Observe additional Bedrock block storages (e.g. waterlogging)
+    /// before normalization into the edition-neutral single-layer model.
+    pub fn decode_column_with_layers(
+        dim: u8, x: i32, z: i32, cols: &ColumnRecords,
+        mut visit: impl FnMut(i8, &Subchunk),
+    ) -> WorldResult<Option<Chunk>> {
         let rec = |k: &[u8]| cols.records.get(k);
         let version = rec(&keys::version_key(x, z, dim)).and_then(|v| v.first().copied()).unwrap_or(0);
         let has_data3d = rec(&keys::data3d_key(x, z, dim)).is_some();
@@ -335,6 +368,9 @@ impl BedrockWorld {
                     source: Box::new(e),
                 }
             })?;
+            if sub.storages.len() > 1 {
+                visit(y, &sub);
+            }
             if let Some(storage) = sub.storages.first() {
                 chunk.slices.insert(
                     y,
@@ -488,6 +524,17 @@ pub struct ColumnRecords {
     pub actors: Vec<Vec<u8>>,
 }
 
+fn digest_ids<'a>(key: &[u8], value: &'a [u8]) -> WorldResult<&'a [[u8; 8]]> {
+    let (ids, tail) = value.as_chunks::<8>();
+    if !tail.is_empty() {
+        return Err(WorldError::Store(format!(
+            "incomplete actor index at {:02x?} ({} bytes), refusing to delete chunks",
+            key, value.len()
+        )));
+    }
+    Ok(ids)
+}
+
 /// What [`BedrockWorld::delete_columns`] removed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DeleteStats {
@@ -500,12 +547,11 @@ pub struct DeleteStats {
 }
 
 impl BedrockWorld {
-    /// Delete whole chunk columns of one dimension in a single pass over the
-    /// database: every chunk record / subchunk whose *decoded* key matches
+    /// Delete whole chunk columns of one dimension. Every chunk record
+    /// and subchunk whose *decoded* key matches
     /// (never a raw prefix match — an overworld base is a byte prefix of the
     /// nether/end keys at the same x,z), each column's `digp`, and the
-    /// `actorprefix` records that `digp` lists (pruning removes entities
-    /// with their chunk, as UMT does).
+    /// `actorprefix` records referenced exclusively by those digests.
     pub fn delete_columns(
         &self,
         dim: u8,
@@ -557,22 +603,57 @@ impl BedrockWorld {
         found.dedup();
         // Keys from older tables may be shadowed by newer tombstones: keep
         // only live ones (and read digp values for their actor ids).
-        let vals = self.get_exact(&found)?;
+        // Keep value reads bounded, even when pruning an entire dimension.
+        // Validate digests before sending any delete batch to the database.
+        const BATCH: usize = 3072;
         let mut victims: Vec<Vec<u8>> = Vec::new();
+        let mut actors = HashSet::<[u8; 8]>::new();
         let mut touched = HashSet::new();
         let mut stats = DeleteStats::default();
-        for (k, v) in found.into_iter().zip(vals) {
-            let Some(v) = v else { continue };
-            let Some((x, z, digp)) = matches(&k) else { continue };
-            if digp {
-                for id in v.as_chunks::<8>().0 {
-                    victims.push(keys::actor_key(*id));
-                    stats.actors += 1;
+        for part in found.chunks_mut(BATCH) {
+            let values = self.get_exact(part)?;
+            for (k, v) in part.iter_mut().zip(values) {
+                let Some(v) = v else { continue };
+                let Some((x, z, digp)) = matches(k) else { continue };
+                if digp {
+                    actors.extend(digest_ids(k, &v)?);
+                }
+                touched.insert((x, z));
+                victims.push(std::mem::take(k));
+                stats.records += 1;
+            }
+        }
+        drop(found);
+        if !actors.is_empty() {
+            // An entity migrating between columns can occur in multiple
+            // digests. A surviving column, even in another dimension, owns
+            // its reference too. Include custom dimensions conservatively.
+            let mut retained = self.prefix_keys(b"digp")?;
+            retained.retain(|k| matches!(k.len(), 12 | 16) && matches(k).is_none());
+            for part in retained.chunks(BATCH) {
+                for (key, value) in part.iter().zip(self.get_exact(part)?) {
+                    if let Some(value) = value {
+                        for id in digest_ids(key, &value)? {
+                            actors.remove(id);
+                        }
+                    }
+                }
+                if actors.is_empty() {
+                    break;
                 }
             }
-            touched.insert((x, z));
-            victims.push(k);
-            stats.records += 1;
+            // Count actual records, not duplicate or dangling references.
+            let mut keys: Vec<_> = actors.into_iter().map(keys::actor_key).collect();
+            keys.sort_unstable();
+            for part in keys.chunks_mut(BATCH) {
+                let values = self.get_exact(part)?;
+                for (key, value) in part.iter_mut().zip(values) {
+                    if value.is_some() {
+                        victims.push(std::mem::take(key));
+                        stats.actors += 1;
+                    }
+                }
+            }
         }
         stats.columns = touched.len();
         let db = self.db();
@@ -621,7 +702,7 @@ impl WorldStore for BedrockWorld {
 
     fn read_raw(&self, node: &WorldNode) -> WorldResult<Vec<u8>> {
         match node {
-            WorldNode::LevelDat => std::fs::read(self.root.join("level.dat")).map_err(WorldError::Io),
+            WorldNode::LevelDat => omt_nbt::document::read_bounded(&self.root.join("level.dat")).map_err(WorldError::Io),
             WorldNode::DbKey(key) => self
                 .get(key)?
                 .ok_or_else(|| WorldError::NoSuchNode(node.clone())),

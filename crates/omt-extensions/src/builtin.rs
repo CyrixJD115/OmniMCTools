@@ -6,6 +6,9 @@
 
 use omt_script::Manifest;
 
+/// The project-owned index. The bundled catalog also works entirely offline.
+pub const CATALOG_URL: &str = "https://github.com/CyrixJD115/OmniMCTools/blob/main/CATALOG.md";
+
 /// A shipped, embedded extension.
 pub struct Builtin {
     /// Folder id once materialized (`a-z0-9-`).

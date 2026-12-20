@@ -8,6 +8,8 @@
     <string>OmniMCTools</string>
     <key>CFBundleIdentifier</key>
     <string>com.cyrixjd115.omnimctools</string>
+    <key>CFBundleIconFile</key>
+    <string>omt.icns</string>
     <key>CFBundleExecutable</key>
     <string>omt-gui</string>
     <key>CFBundlePackageType</key>

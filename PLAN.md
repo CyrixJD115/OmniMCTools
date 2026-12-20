@@ -14,7 +14,46 @@
 
 ---
 
-## 0. Progress ledger (updated 2026-11-21 — **native plugins (compiled-Rust extensions: omt-plugin-abi / omt-plugin SDK / omt-nativehost loader, C-ABI+JSON+SNBT boundary, Install plugin…); earlier: extension platform: the `omt-extensions` crate (Lua tool tabs + declarative UI, NBT actions, omt.* world/NBT/item APIs), Chest Explorer example, item icons**; earlier 2026-11-20: streamed isometric tiles, add-on resource packs (Bedrock + Java, world/game/imported), Pixelarticons UI icons; before that: UI/UX overhaul (themes, shell, library, generated art), launcher-aware detection, real textures from the installed game, standalone Map Viewer with styles / textured / 3D views; Map Viewer compact uNmINeD layout (nav + tool rail + tabbed panel)**)
+## 0. Progress ledger (updated 2026-12-19)
+
+### 2026-12-19 · As built and verified
+
+- **World access and recovery.** The CLI and GUI open Java ZIP, Bedrock MCWORLD and MCTEMPLATE containers. Wrapper folders and sibling files survive a workspace Save. Extraction checks links, paths and expanded byte counts. Each editable session marks its private working copy under a file lock. Settings can reopen inactive copies after an interruption. This recovers edits flushed to the working copy. Keystrokes held only in memory can still be lost. Map Viewer archive copies are temporary.
+- **NBT.** The iterative SNBT parser checks position, depth, element types, duplicate names and typed arrays. Bounded reads and decompression limit standalone documents to 256 MiB. Single-root saves reject trailing records. The Bedrock editor retains sequence boundaries, empty-list hints and actor keys. Undo and redo now track branch identity and failed moves preserve their source. The tree has type glyphs, and standalone decode failures offer a paged, read-only hex view.
+- **Conversion and Java facts.** The fixture manifest for Java 26.3 checked out. The `java26_heightmap_column_order` probe matched 16,384 of 16,384 WORLD_SURFACE columns and 3,466 unambiguous MOTION_BLOCKING columns from 64 chunks. The layout uses `z * 16 + x`, seven non-spanning 9-bit values per long and `topY + 64 + 1`. LZ4 block stream support covers inline and external Anvil reads, with independent Java-produced test data. The supplied save uses ordinary compression.
+- **M4.** Registry and palette work includes Java 26.3 state shapes and Bedrock water layers. Coverage now includes paired chests, sign faces, named books, item components, selected entity fields, weather, clocks, game rules and generator sidecars. A synthetic disk fixture passed Java → Bedrock → Java → Bedrock with a double chest, a named book with two enchantments and a two-sided sign. The real Java fixture yielded 3,608 converted chunks per direction and 3,278 skipped proto chunks, with zero failed chunks. There were 7,658 and 473 reported loss rows respectively. Remaining mappings and gameplay still need verification.
+- **Editing and pruning.** Nine building masks work across chunk seams. The experimental `omt edit` previews on a private copy, saves only to a new destination and supports analysis and structure transfer. Undo and redo, sparse clipboard handling, orientation changes and region-batched writes have tests on disposable copies. Pruning avoids loading Java NBT unless a time filter needs it, treats unknown times separately, validates existing records before rewrite and protects actor references in retained Bedrock chunks. Editor limits still include collision-dependent heights and transferring attached inventories and secondary layers.
+- **Maps.** Region lookup, dimension-specific results, paginated players, optional Java profile resolution, palette-based counts and export bounds are in place. Images use staged writes. Web maps mask edge tiles, omit out-of-area markers, exclude players by default and stage updates. Replacing a map retires tiles from the previous manifest and refuses unfamiliar content in the managed directory. Real archive checks decoded 6,886 Java and 6,050 Bedrock chunks. PNG, JPEG, WebP and incremental web export were exercised against a real Java save.
+- **Shell and extensions.** There are 15 themes including Creeper, Ender Dragon and Aether. Custom decorations, session tabs and keyboard navigation, saved preferences and unsaved-close guards are in place. Optional local debug logging records event type and timing. Discord is disabled unless a public application ID is configured. Its local IPC handshake and activity fields were checked against a mock. Lua and native tools share a streaming region scan and `block_counts`. See the [extension catalog](CATALOG.md) and `omt extensions --export DIR` for offline packages. Publishing the catalog link requires publishing the repository changes.
+- **Console inventory.** New Nintendo 3DS and Wii U inspection is a read-only exception to the original scope. The 3DS reader checks a signed-coordinate CDB index and a backup, plus available level metadata. The Wii U reader checks an uncompressed or zlib-wrapped big-endian file table and region headers. Coverage plots and the `inspect` and `chunks` commands have been checked on synthetic saves. No console terrain or player conversion, repacking or writing.
+- **Research.** The local [REA evidence ledger](../RE/rea/dec19/findings.md) records a fresh UMT Ghidra query and managed metadata from uNmINeD. Static findings informed archive and player/region navigation behavior. Parser choices and limitations are documented with [public format references](README.md#console-save-inspection).
+- **Release checks.** See [packaging](packaging/README.md) for Linux AppImage and tarball, Windows NSIS installer and portable ZIP, and the macOS universal app workflow. Windows checks here use Wine. Native Windows/macOS execution, notarization, live service checks, populated Java Nether/End round trips and in-game loading remain open. No release has been published.
+
+#### Verification on 2026-12-19
+
+| Check | Outcome |
+| --- | --- |
+| Locked workspace build and tests | 432 standard checks passed. All 29 ignored checks also passed in separate optimized runs, including the plugin doc test, resource packs and fuzz smoke. |
+| Code checks | Workspace Clippy with all targets and warnings denied, locked fuzz target compilation and `git diff --check` passed. |
+| Cross-edition building | `crates/omt-cli/tests/build_and_convert.rs` reproduced a 105-block glass dome across four Java chunks, transferred it via NBT to a Bedrock copy and previewed the reverse transfer via MCSTRUCTURE. The source selections stayed unchanged. |
+| Explored Nether and End | The Bedrock-origin round trip through a Java ZIP and back to MCWORLD preserved the coordinate sets of all 118 Nether and 736 End chunks. Both archives decoded and rendered. The outbound report recorded 8 dropped values and 216 coercions. This is separate from the Java-origin fixture with an unexplored Nether and End. |
+| Desktop | The Linux release opened all 15 home themes and both synthetic console examples in isolated Weston sessions. Windows x64 under Wine agreed with Linux on 6,886 Java and 5,196 Bedrock Overworld coordinates. The installer, CLI, GUI navigation and uninstall passed with desktop fonts installed. A fontless Wine environment can leave labels blank. Headless checks did not cover every keyboard and window gesture. |
+| Distribution | The Linux x86-64 tarball and AppImage and the Windows x64 installer and ZIP are local artifacts under `target/packages`. The CLI and GUI in the tarball match the production binaries. All four package checksums verified. |
+
+Run the fixture tests with the §8 environment set. Tests that write to a copy should run serially, with the editor paths pointing to independent scratch folders. The following sequence also runs the ordinary gates.
+
+```sh
+cargo build --workspace --locked
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo check --manifest-path fuzz/Cargo.toml --locked
+cargo test --workspace --release --locked -- --ignored --test-threads=1
+```
+
+Older dated entries below record the state at the time of each change.
+
+
+**2026-11-29 — Roadmap refresh + `omt roadmap` command (user ask: update the roadmap and give devs a command to see what's next / what's completed).** Added `crates/omt-cli/roadmap.json` (embedded status board — milestones, feature tracks, up-next, and decided-against items) and `omt roadmap` (`--done`, `--next`, `--json`) to surface it from the CLI. Refreshed §9 into a real roadmap (M5/M6/M7 stamped as built & shipping with their caveats; M4/M8 flagged in progress). Verified: `cargo build -p omt-cli` clean, `omt roadmap`/`--next`/`--done`/`--json` all render. Keep `roadmap.json` and §9 in step when a milestone lands.
 
 **2026-11-21 — Extension/plugin depth: shared world API (entities/biome/height), UI vocabulary (badge/image/number), Lua omt.util.** Verified: `cargo test --workspace` **351 passed / 0 failed**, clippy `-D warnings` clean, files < 1000 lines; screenshot `target/shots/native4.png` (compiled native plugin on java-26.3: badge "2 found" + `biome: minecraft:jungle · surface Y: 110` from the new `host.biome`/`host.height` calls + chest grid). Benefits **both** Lua and native equally (both go through the shared host API).
 - **Shared host API** (`omt-plugin-abi::HostRequest` + `omt-extensions::ops` + Lua `world_api` + `omt-plugin::Host`): `entities(dim, box, filter)` (native parity; Lua already had it), `biome(dim, x, y, z)` (via `omt_render::biome_at`, both editions — added `omt-render` dep to omt-extensions), `height(dim, x, z)` (surface Y). New `EntityInfo` / `HostResponse::Entities`/`Int`.
@@ -203,7 +242,11 @@
 | M1 world open/browse | ✅ done | Bedrock: 17,511 subchunks / 71.7M blocks / 0 errors, byte-identical re-encode (`OMT_BEDROCK_FIXTURE=<world> cargo test -p omt-bedrock --test fixture`). Java: Anvil rw + synthetic world round-trip (`cargo test -p omt-java`). CLI: `omt inspect/nbt/chunks/chunk/ldb` verified against `world_ref/` |
 | M2 NBT editor | ✅ done | `omt-nbt`: `from_snbt` (vanilla-syntax parser w/ position errors), `edit.rs` (`TagPath`/`EditOp`/`UndoStack` w/ coalescing), `document.rs` (format-preserving load/save, atomic temp+rename, `.omt_backup`). `omt-gui`: tabbed Iced editor (tree browse/expand, inline SNBT edit, add/del/rename/move, Ctrl+Z/Y/S/F hotkeys, search+next, SNBT copy/paste via clipboard, dirty ●, green/amber change highlight, rfd file picker). CLI: `omt nbt --set PATH --value SNBT [--out]`. 58 workspace tests; Bedrock fixture level.dat edit→save→reload verified end-to-end (backup byte-identical). Not verified: in-Minecraft load (no runtime), real Java fixture still absent |
 | M3 chunk converter (both directions) | ✅ **DONE** — registry included | Converter core fixture-verified both directions (2026-11-04); **semantic registry DONE 2026-11-10** — 35,363 state rules (99.0% of Java states) + 20 renames + 151 biomes + 42 enchants embedded and wired both directions; stateful fixture-combo coverage 97.3% (modded passthrough per §1.2); 160 workspace tests, 0 warnings, clippy clean; see §0 2026-11-10 (3) |
-| M4–M8 | not started | M4 head start landed with M3b (Java entity regions written from Bedrock actors); M4 proper (entity/item/tile semantics, level.dat) next |
+| M4 conversion semantics | in progress | disk acceptance fixture passes, coverage and in-game checks remain |
+| M5 pruning | implemented | Java and Bedrock fixture copies, byte comparisons and dimension checks |
+| M6 maps | implemented | 2D, isometric, 3D, image and web export |
+| M7 extensions | implemented | LevelDB, Lua, native SDK and local catalog |
+| M8 desktop release | in progress | UI, recovery and packaging in place, native checks pending |
 
 Open items carried forward: parsedat-bedrock preamble-robustness port into `BedrockLevelDat::parse`; unknown 1.26 chunk tags 0x35/0x3f/0x40/0x41 kept raw (REA backlog); rename/undo sequences make change-highlight paths best-effort; full copy-on-open *workspace* model (§3.3) lands with M3 write paths (M2 saves are per-file and already safe).
 
@@ -225,23 +268,24 @@ Open items carried forward: parsedat-bedrock preamble-robustness port into `Bedr
 |---|---|
 | **Java Edition** | **Latest stable line only** (currently the 1.21.x/26.x era — see §2 "version registry"). Read + write. |
 | **Bedrock Edition** | **Latest stable line only**, world sources: **Windows 10/11** (`%LOCALAPPDATA%\Packages\Microsoft.MinecraftUWP_8wekyb3d8bbwe\LocalState\games\com.mojang\minecraftWorlds\`) and **Android** (`games/com.mojang/minecraftWorlds/` pulled via user copy or `adb`, plus generic folders) and **`.mcworld` / `.mctemplate`** archives. |
-| **World containers** | Java world folders + zips; Bedrock folders + `.mcworld`/`.mctemplate`. |
+| **World containers** | Java world folders and ZIPs, Bedrock folders, `.mcworld` and `.mctemplate` import |
+| **Console inspection** | Exported 3DS world directories and supported Wii U `savegame.wii` files, read-only |
 | **Dimensions** | Overworld, Nether, The End — all three, both editions. |
 | **Modules** | World browser · NBT editor (undo/redo/search/hex) · Converter (Java⇄Bedrock, latest⇄latest) · Pruner (Box/Circle/Polygon/Split/Time/Optimize/Void) · Chunk Locator 2D map + Slicer · LevelDB browser · Lua extensions. |
-| **Platforms for the tool itself** | Desktop: Windows + Linux (64-bit). CLI-first core, GUI on top. |
+| **Platforms for the tool itself** | Linux and Windows x64, plus macOS Intel and Apple silicon build targets |
 
 ### 1.2 Explicitly OUT of scope (say no early, stay fast)
 
 | OUT | Rationale / behavior instead |
 |---|---|
-| Legacy consoles (PS3/X360/Wii U) | UMT's obfuscated secret sauce, tiny audience → not worth it. Never. |
+| Other legacy consoles and console writes | Outside the tested formats in §1.1. 3DS and Wii U inspection is experimental. |
 | Old-version worlds & up/downgrades | If input world is older than our minimum (§2), show "open & re-save it in the current game once, then retry." Minecraft itself is the upgrader. No format-version ladders. |
 | Accounts, plans, DRM, telemetry, updater-server | Dropped entirely (UMT's `doDRM`/`/updateActivityLog` layer documented in addendum §7 and deleted). |
 | Modded worlds | Vanilla only; detect mod blocks (`minecraft:`-unknown ids / huge registries) → warn, best-effort, no mapping. |
 | Realms/Education/`*.mctemplate` authoring beyond open | Reading templates = yes (it's a zip). Writing them = out. |
 | Player data conversion across editions | Account-bound, impossible in principle (UMT skips it too). Player NBT *editing* in-world = yes. |
 | macOS/iOS Bedrock sources | Later, if ever (folder layout is the same — low cost but not now). |
-| 3D world editor ("Commander"/"3D Editor") | Doesn't even exist in UMT's build (stubs). Out. |
+| Full 3D construction suite | The experimental World Editor offers selection and preview, brushes and structure tools. |
 
 ### 1.3 "Latest" policy in one line
 One Java format generation (**1.18+ sections/`block_states`**, in practice 1.20.5+), one Bedrock generation (**1.18+ subchunks with 3D biomes**, in practice 1.21+), and a tiny **version registry file** we bump each release instead of compiling in ten years of history.
@@ -365,7 +409,7 @@ Format per module: **[F]** features, **[FN]** internal functions to build, **[RE
 - **[FN]** Anvil reader/writer (4 KiB sectors, 8 KiB header, compression schemes 1/2/3 + lz4 if current Java uses it — verify against a real current world), **lenient mode** (region dedup / bad-offset skip — UMT corruption strings, addendum §4); LevelDB open (rusty-leveldb + raw-zlib block support), key codec `[x LE][z LE][dim][tag]`, subchunk `[…0x2F][y]`, `data2D/3D`, `~local_player`, `actorprefix`/`digp`, dimension encoding.
 - **[RE]** `ChunkTaskLoad::run 0x45A230` (region paths + `:DB/:CHUNK`), UMT's leveldb build (`leveldb.BuiltinBloomFilter2`, ZlibCompressorRaw — raw zlib, not snappy: pick leveldb crate accordingly or patch).
 - **[REA]** `0x45CB70`+neighbors for exact region-sector state machine; LevelDB key-build function (search xrefs to `"Overworld"` string) to confirm current key layout incl. dimension encoding.
-- **As built / deviations:** LevelDB via **`bedrock-leveldb 0.3.1`** (has raw-zlib — the rusty-leveldb plan was dropped); `.mcworld`/zip opening still TODO (folders only); Mojang name resolution not yet wired. Java `level.dat` nests fields under a root `Data` compound (handled). Anvil writer emits zlib scheme; lz4 unverified until a real Java fixture exists.
+- **As built.** Raw-zlib LevelDB, folders, `.mcworld`, `.mctemplate` and ZIPs. Optional cached name resolution in Map Viewer. Anvil reads gzip, zlib, uncompressed and LZ4 streams. Normal new chunks use zlib.
 - **Verified 1.26.52 format facts** (empirically, byte-exact on fixtures — these override older public docs for M3+):
   - Chunk keys: base `[x LE][z LE]` (+ dim byte 1/2 for nether/end). Tags: **0x2B** data3D · **0x2C** chunk version (byte 42) · **0x2F+y** subchunk · **0x31** block entities (**sequence** of LE NBT roots, one per entity) · **0x33** block ticks · **0x36** finalized state (i32) · **0x3A** fluid ticks · **0x77** structure refs · `digp`+base → actor digests · `actorprefix`+8B id → actor NBT. Unknown raw-kept: 0x35/0x3F/0x40/0x41.
   - Subchunk payload: `[ver=9][storage_count][y byte]` then per storage `[header bits<<1|runtime][word-aligned packed 4096 indices][palette]` — packing is **word-aligned int32** (`floor(32/bits)` values/word), palette = u32 count + full NBT-root entries (`0a 00 00` + `name`/`states`/`version`), and **bits==0 means one palette entry with no count prefix**.
@@ -379,7 +423,7 @@ Format per module: **[F]** features, **[FN]** internal functions to build, **[RE
 - **[FN]** `EditOp` enum + `UndoStack`; SNBT (de)serializer (bonus: round-trips with text).
 - **[RE]** UMT `NBTTreeView`/`TagItemWidget` anatomy + QSS in guide §3; `CharCommand` = QUndoCommand interface.
 - **[REA]** copy/paste text format: xref `copy`/`paste` handlers near `TagItemWidget` meta-strings if we want byte-compatible clipboard text (low priority — SNBT is fine).
-- **As built:** everything above except tag-icon set (text type labels) and in-GUI hex fallback (`omt nbt --hex` covers it). Acceptance: Bedrock fixture `level.dat` gamerule edit + undo verified programmatically & via CLI end-to-end (backup byte-identical); Java side synthetic only — **real Java fixture still absent**; in-game load unverified (no runtime here).
+- **As built.** Includes type icons and standalone hex fallback. Verified byte-preserving Bedrock saves and targeted Java chunk edits. In-game loading remains unverified.
 
 ### M3 — Registry + converter core (blocks/biomes/height) — **✅ DONE (both directions 2026-11-04; registry 2026-11-10 — see §0 (3))**
 - **[F]** Java⇄Bedrock chunk conversion at latest: blocks (state⇄runtime-id), 3D biomes, heightmaps (recompute MOTION_BLOCKING family), section split (Java 16-block sections ⇄ Bedrock 16-block subchunks, Y −64..319 aligned — **both editions share the 1.18+ coordinate space, no shifting needed**, biggest simplification vs UMT), `Status` mapping, options: skip-partial chunks, include entities/tile-entities/ticks toggles, dimension toggles. **As built (Java→Bedrock direction):** blocks (1:1 name passthrough; stateless only until registry lands — stateful blocks drop properties *with a loss row*), 3D biomes (seed id table, unmapped → ocean + loss row), heightmaps (Java `MOTION_BLOCKING` copies 1:1 per the probe fact; WORLD_SURFACE fallback; recompute-from-blocks last), section⇄subchunk split with YZX⇄XZY permutation, proto-chunk skipping (UMT default ON), per-chunk loss ledger aggregated per dimension. Ticks and entities are deferred (loss rows; entities = M4 per plan). **As built (Bedrock→Java direction, 2026-11-04 (3)):** the full reverse path — see §0 ledger entry (3) for the component list; stateful blocks pass through name-only with loss rows (same registry-blocked rule as forward), biomes downsample per 4³ cell with a counted `ValueCoerced` row, heightmaps copy 1:1, block entities pass through with an aggregate row, and Java entity regions are written from Bedrock actors (M4 head start). Ticks still deferred (empty lists, as vanilla writes for fully-generated chunks).
@@ -421,7 +465,7 @@ Format per module: **[F]** features, **[FN]** internal functions to build, **[RE
 - **Head start landed 2026-11-11:** the theme token palette + component styles (`omt-gui/src/style.rs`: Standard/Primary/Confirm/Danger/Ghost buttons, cards, dark inputs), branded tab bar, card home, card toolbar — all per the recovered QSS. Remaining M8: frameless title bar, workspaces, settings TOML, crash-safe recovery, tag-type icons (UMT has `:/img/icons/tags/*`), optional Discord Rich Presence (`discord_game_sdk.dll` static import in UMT; `discord-rich-presence` crate). The NBT field dictionary lives in `omt-gui/src/dictionary.rs` (additive; grow per user need, not toward UMT's DB contents).
 
 ### Standing: quality gates (as built 2026-11-08)
-- **Automated CI** (`.github/workflows/ci.yml`): push + PRs to main; matrix `ubuntu-latest` + `windows-latest` on Rust stable running `cargo build --workspace`, `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, with `Swatinem/rust-cache`. Fixture-gated tests stay skipped: the three fixture e2es are `#[ignore]`, the level.dat tests early-return when the env/path is missing — verified nothing in a plain `cargo test --workspace` reads `world_ref/` (no secrets/fixtures in CI). A nightly ubuntu job *compiles* the fuzz targets (`cargo fuzz build`, never runs them).
+- **Automated CI** runs the locked build, tests and Clippy on Linux, Windows and macOS. Local checks on this host cover Linux and cross-compilation for Windows.
 - **Fuzz targets** (`fuzz/`, own nightly cargo workspace — deliberately not a repo member): `fuzz_nbt_reader` (read BE/LE + `Container::decode` sniffing), `fuzz_region_reader` (`RegionFile::from_bytes` + `read_chunk`), `fuzz_subchunk_codec` (`Subchunk` v8/v9 + `Data3d` decode⇄encode idempotence), `fuzz_leveldb_key` (`decode_key` + encoder→decoder round-trips for real dims/tags). Seed corpus per target in `fuzz/corpus/`; run book in `fuzz/README.md`. 60 s smoke runs 2026-11-08, all clean: 864,884 / 266,545 / 972,166 / 8,328,239 execs. **Crasher found & fixed** (see §0): packed storage declaring 4096 indices with a **zero-length palette** decoded fine but re-encoded as an invalid bits==0 storage — decode now rejects it as a typed error (`SubchunkError::EmptyPalette` / data3D reason) + serializer preserves raw bits when indices exist; regression tests in `crates/omt-bedrock/tests/fuzz_regressions.rs`; Bedrock fixture e2e re-run green after the fix. Documented non-goal: leveldb-key round-trip for non-real dims/tags (dim-byte ≤2 ambiguity is inherent to the format heuristic).
 - **Property tests** (proptest, dev-dep of `omt-nbt` only; `crates/omt-nbt/tests/properties.rs`): arbitrary valid `Tag` trees (bounded depth, unique compound keys, homogeneous lists — the binary format's single element-type id) round-trip write→read in **both byte orders**, and `from_snbt(to_snbt(tag)) == tag`; pinned gotcha cases (signed ByteArray, i64 MIN/MAX, float shortest-round-trip incl. subnormals/infinities/±0.0; NaN excluded — NaN ≠ NaN).
 - **Manual / pending:** region-rewrite byte-compare property (needs the fixture harness), conversion diff harness (golden §8), fuzz campaigns beyond smoke runs (opt-in, local only).
@@ -455,18 +499,20 @@ Screens: **Home** (world list + open) → **Workspace** per world with sidebar: 
 | Bedrock runtime-id instability across releases | Runtime IDs are per-save palette-referenced — always resolve through each world's own subchunk palettes, never globally; registry maps *names+states*, not runtime ids. | open (principle already followed by M1 decode) |
 | ~~leveldb crate lacks raw-zlib blocks~~ | ~~rusty-leveldb supports custom compressors; if not, vendor it (MIT)~~ | ✅ retired — `bedrock-leveldb 0.3.1` reads/writes raw-zlib Bedrock dbs natively (M1) |
 | Registry hand-mapping size (~1000 blocks × 2) | ~~Generate 90% from data, hand-map the semantic 10%~~ **✅ RESOLVED 2026-11-10** — 99.0% of Java states generated (35,363 rules) from client.jar+Chunker data+170 hand-map patterns (~10% semantic, exactly as planned); per-state output validated against the Bedrock registry at generation time (wrong transforms become gaps, never table rows); Bedrock-side reverse derived from the same table; fixture-verified 97.3% vanilla stateful-combo coverage. Modded blocks stay best-effort passthrough per §1.2. | ✅ retired |
-| Mojang API deprecation (session server) | Cache-first, optional feature, degrade gracefully to UUIDs. | open (not yet wired) |
+| Mojang profile availability | Manual, rate-limited lookup with a 24-hour local cache, validated UUID and editable aliases | implemented, offline tests only |
 | UMT name proximity (OMT vs UMT) | Intentional homage; README disclaimer keeps the clean-room line explicit (independent implementation, not a fork, not affiliated). | standing |
 | ~~Bedrock block index order assumed XZY~~ | ~~Verify against REA `0x4C0F60`~~ | ✅ retired 2026-11-03 — REA verified `getBlock`/`setBlock` (`0x4A9DF0`/`0x4AE610`): `idx = (x<<8)|(z<<4)|y` (Y fastest); UMT (Bedrock ≤26.50) and our 1.26.52 fixtures agree |
-| Java **heightmap column order** (z-major assumed) | data3D side empirically verified z-major (99.6%, probe); Java side assumed same order + same +1 encoding (numeric values then copy 1:1). Wrong order = transposed heightmap — single-function fix. | open — verify when Java fixture lands (converter warns via loss rows only if absent) |
+| Java heightmap order | Java 26.3 fixture probe in §0 confirms z-major column order and the height offset. | verified for this fixture |
 | Universal-model order mixing (Java YZX vs Bedrock XZY) | ~~latent: Bedrock reads copied XZY into YZX-typed `Slice`~~ ✅ fixed 2026-11-04 — normalized XZY→YZX at the store boundary; permutation round-trip + absolute-position tests in `omt_world::packing`; e2e fixture test asserts through both permutations |
 | Java **pre-1.16 continuous packing** in the old unpacker | ~~latent: `unpack_java_indices` read the pre-1.16 continuous stream~~ ✅ fixed 2026-11-04 — rewritten non-spanning per wiki.vg in `omt_world::packing` (our read floor is 1.18, where non-spanning is the layout); known-vector tests pin the long-boundary behavior |
 | Java **entity-region container/layout** (M3b writes `entities/r.x.z.mca`, zlib scheme 2) | ~~Folder layout unresolvable without a Java fixture~~ **✅ RESOLVED 2026-11-08** — the real 26.3 fixture carries entity regions at `dimensions/minecraft/<dim>/entities/` with root `{Position:IntArray, DataVersion, Entities}` exactly as M3b writes them. Remaining (small): the converter's Java *targets* still write the classic layout (`entities/`, `DIM-1/entities`) while its reader accepts both; whether a 26.3 client still opens classic-layout folders is unverifiable without a runtime — switch the writer when decided. | reader ✅; writer layout decision pending in-game check |
 | Java **chunk-root fields we omit** (`isLightOn`, `LastUpdate`, `structures`; empty `PostProcessing`) | Fixture-verified 2026-11-08: the game DOES write `isLightOn`, `LastUpdate` and `structures` in every chunk root. OMT still omits them (assumption: the game fills defaults / relights on load — unverifiable without a runtime). If a target game proves it matters, the writer gains the fields in one place (`chunk_to_java.rs`). | open (assumption sharpened) |
-| Java **26.3 flattened block palette** (writer side) | Reader accepts all eras (`java_palette_entry`); the converter's Java-chunk *writer* still emits legacy `{Name, Properties}` compounds. 26.3 also writes `List<String>` / `{ "" }` / `{ id, properties }` — whether the 26.3 client still READS legacy-shaped palettes is unverifiable here. If ever needed, the writer switches shapes in one place (`chunk_to_java.rs` palette emit). | open (writer is legacy-shape) |
-| Bedrock actors written to Java **without a UUID** | Probe-verified: Bedrock actors carry no UUID (only `UniqueID` Long). OMT renames `identifier`→`id` and writes actors UUID-less, reporting each chunk's count — never inventing ids. Whether the target game assigns identities on load is unverifiable here (no runtime). | open — verify in-game when a runtime/Java fixture is available |
+| Java 26.3 block palettes | The writer uses the current palette forms and reads its output back through the store. | disk round trip verified, gameplay pending |
+| Bedrock actors without Java UUIDs | Missing UUIDs are recorded as losses. Numeric Bedrock actor identities have no direct matching Java UUID. | game behavior unverified |
 
 ## 8. Test-world fixtures (what to provide, when)
+
+The original worlds and their derived ZIPs stay outside git. Use `OMT_JAVA_FIXTURE`, `OMT_BEDROCK_FIXTURE` and `OMT_BEDROCK_NETHER_FIXTURE` for read-only fixtures. Set `OMT_EDIT_JAVA` and `OMT_EDIT_BEDROCK` to **disposable copies** before running editor integration tests serially. Map export uses `OMT_EXPORT_FIXTURE` and an empty `OMT_WEB_OUT`. Resource tests require `OMT_VANILLA_RP` (the parent of the vanilla pack) and `OMT_JAVA_PACK` (a Java resource ZIP).
 
 User-provided; drop into `tools/world-fixtures/` (never commit publicly). **Status:** three Bedrock 1.26.52 worlds provided and in use at `world_ref/` (`e1j7l0I-l68=` "Base", `eCs-bHSnfhQ=` "Alt Settings", `jQS+FzM7v-0=` "Exp" — behavior-pack content included). **Java fixture PROVIDED 2026-11-08**: `world_ref/java-26.3` (Prism 26.3 survival, "Omni MC Tools", DataVersion 5023, integrity manifest `world_ref/java-26.3.sha256manifest`) — currently spawn-area only (~6.9k chunks, nether/end dirs unexplored); user keeps filling the checklist below.
 
@@ -475,13 +521,22 @@ User-provided; drop into `tools/world-fixtures/` (never commit publicly). **Stat
 | `java-latest.vanilla` | Fresh survival world, current release; ~10 chunks explored; a village/monument; chests w/ enchanted+named items+books; signs; maps; one of each: furnace, barrel, item frame, boat/minecart; all 3 dims entered | **provided 2026-11-08 — checklist content still accumulating (nether/end visit, chests, signs, frames)** |
 | `bedrock-win.latest` | Windows Bedrock world, same content checklist as above | ✅ provided (×3, at `world_ref/`) |
 | `bedrock-android.latest` | Android world (copy `minecraftWorlds/<id>` via file manager/adb), same checklist | M1 parity (optional now — folder layout proven identical) |
-| `*.mcworld` export of `bedrock-win.latest` | template + world variants | M1 archive open (TODO) |
+| Wrapped Java ZIP, Bedrock MCWORLD and MCTEMPLATE | Archive copies constructed from local saves | inspection tested, template authoring excluded |
 | Edge: corrupted region | One `.mca` with duplicate sector entries (we can synthesize) | ✅ synthesized in omt-java tests |
 | Edge: huge world | Any 1–2 GB world for perf baselines | M5/M6 |
 
-## 9. Milestone order & rough sizes
+## 9. Milestone order & rough sizes — roadmap
 
-M0 nbt (S) ✅ → M1 world-open (L) ✅ → M2 nbt-editor (M) ✅ → M3 registry+converter-core (XL) ✅ core both directions; registry-gen next → **M4 entities/items/level.dat (L) ← next** → M5 pruner (M) → M6 render (L) → M7 ldb+ext (M) → M8 polish/release (M). CLI ships every milestone; GUI became usable at M2, good at M6.
+**Live status board:** `omt roadmap` prints what's done / in progress / planned
+(`--done`, `--next`, `--json`). Its data is `crates/omt-cli/roadmap.json`,
+embedded at build time — keep it in step with this section when a milestone
+lands. The concise picture:
+
+M0–M3 cover the codecs, world stores, editor and registry. M4 conversion fidelity remains in progress. M5–M7 have implemented pruning, maps and extensions. M8 desktop features and package scripts are in place. Native Windows and macOS verification remains open. The World Editor and 3DS/Wii U readers are experimental. Refer to the dated §0 entry for the distinction between automated checks and in-game acceptance.
+
+Decided against (kept so they aren't re-raised): Marketplace/encrypted-world &
+add-on decryption (DRM circumvention — declined); a universal cross-OS WASM
+plugin format (researched, dropped — native `.so`/`.dll`/`.dylib` is the path).
 
 ## 10. REA workflow for implementation-time questions
 

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 #[derive(Debug, clap::Args)]
 pub struct Args {
-    /// World folder (Java or Bedrock).
+    /// World folder or .mcworld, .mctemplate or .zip archive.
     world: PathBuf,
     /// Show at most this many failures.
     #[arg(long, default_value_t = 30)]
@@ -15,7 +15,8 @@ pub struct Args {
 
 pub fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
     let t = std::time::Instant::now();
-    let r = omt_edit::verify::verify(&args.world)?;
+    let input = crate::WorldInput::open(&args.world)?;
+    let r = omt_edit::verify::verify(input.root())?;
     println!("chunks          : {}", r.chunks);
     println!("block entities  : {}", r.block_entities);
     println!("entities        : {}", r.entities);

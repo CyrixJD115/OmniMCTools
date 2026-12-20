@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use iced::widget::{button, column, container, progress_bar, row, space, stack, text};
+use iced::widget::{button, column, container, grid, progress_bar, row, space, stack, text};
 use iced::{Alignment, Color, Element, Length, Task};
 use omt_texpack::Found;
 
@@ -104,21 +104,43 @@ impl OmniMCTools {
 
     fn theme_picker(&self) -> Element<'_, Message> {
         let current = self.settings.theme;
-        let cards = ThemeKind::ALL.iter().fold(row![].spacing(10), |r, &k| {
-            let scene = k.scene().unwrap_or(omt_art::Scene::Night);
-            let preview = stack![
-                container(assets::banner(scene, 70.0)).width(150).height(70).clip(true),
-                container(row![swatch(k, 0), swatch(k, 1), swatch(k, 2)].spacing(4)).padding(6),
-            ];
-            let label = text(k.to_string()).size(12);
-            r.push(
-                button(column![preview, label].spacing(6))
-                    .padding(6)
-                    .on_press(Message::SetTheme(k))
-                    .style(style::button_style(if k == current { Btn::ChipOn } else { Btn::Card })),
-            )
-        });
-        container(column![text("Theme").size(14), text("Applies instantly. Deepslate's Home banner follows the time of day.").size(11).color(style::muted()), cards.wrap()].spacing(8))
+        let cards = grid(ThemeKind::ALL.into_iter().map(|k| {
+            let tokens = style::tokens_of(k);
+            let selected = k == current;
+            let scene = k.scene().unwrap_or_else(assets::local_scene);
+            let palette = row![swatch(tokens.nav), swatch(tokens.accent), swatch(tokens.info)].spacing(1);
+            let mut badges = row![palette, space::horizontal()];
+            if selected {
+                badges = badges.push(
+                    container(assets::glyph(omt_art::Glyph::Check, tokens.on_accent, 16.0))
+                        .padding(2)
+                        .style(move |_| container::Style::default().background(tokens.accent)),
+                );
+            }
+            let preview = stack![assets::preview(scene), container(badges).padding(4)];
+            let caption = container(text(k.to_string()).size(12).color(tokens.fg).font(style::BOLD))
+                .width(Length::Fill)
+                .padding([5, 6])
+                .style(move |_| container::Style::default().background(tokens.nav));
+            button(column![preview, caption])
+                .padding(3)
+                .on_press(Message::SetTheme(k))
+                .style(move |_, status| {
+                    let line = if selected { style::accent() } else if status == button::Status::Hovered { style::info() } else { style::t().border };
+                    button::Style {
+                        background: Some(iced::Background::Color(tokens.nav)),
+                        border: iced::border::rounded(4).color(line).width(if selected { 2 } else { 1 }),
+                        ..Default::default()
+                    }
+                })
+                .into()
+        })).fluid(200).height(Length::Shrink).spacing(8);
+        container(column![
+            row![text("Theme").size(14), text(format!("{} · {}", current, if style::t().dark { "Dark" } else { "Light" })).size(12).color(style::accent())]
+                .spacing(12).align_y(Alignment::Center),
+            text("Themes apply immediately. Deepslate follows your local time on Home.").size(12).color(style::muted()),
+            cards,
+        ].spacing(8))
             .padding(12)
             .style(style::card())
             .into()
@@ -185,12 +207,13 @@ impl OmniMCTools {
     }
 }
 
-fn swatch<'a>(k: ThemeKind, i: u8) -> Element<'a, Message> {
-    let t = style::tokens_of(k);
-    let c: Color = match i {
-        0 => t.bg,
-        1 => t.surface_hi,
-        _ => t.accent,
-    };
-    container(space::horizontal().width(14)).height(14).style(move |_| container::Style { background: Some(iced::Background::Color(c)), border: iced::border::rounded(3).color(Color::WHITE.scale_alpha(0.6)).width(1), ..Default::default() }).into()
+fn swatch<'a>(color: Color) -> Element<'a, Message> {
+    container(space::horizontal().width(12))
+        .height(12)
+        .style(move |_| container::Style {
+            background: Some(iced::Background::Color(color)),
+            border: iced::border::color(Color::BLACK.scale_alpha(0.5)).width(1),
+            ..Default::default()
+        })
+        .into()
 }

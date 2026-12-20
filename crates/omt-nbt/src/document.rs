@@ -6,9 +6,12 @@
 //! file is renamed over the target — an interrupted save can never leave a
 //! half-written original.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use crate::{BedrockLevelDat, ByteOrder, Container, Nbt, Tag};
+use crate::container::DOCUMENT_LIMIT;
+
+use crate::{ByteOrder, Container, Nbt, Tag};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NbtFormat {
@@ -16,6 +19,9 @@ pub enum NbtFormat {
     BedrockLevelDat,
     /// Java-flavored `.dat`: gzip-compressed big-endian NBT.
     JavaGzip,
+    ZlibBigEndian,
+    GzipLittleEndian,
+    ZlibLittleEndian,
     /// Uncompressed big-endian.
     RawBigEndian,
     /// Uncompressed little-endian.
@@ -27,6 +33,9 @@ impl NbtFormat {
         match self {
             Self::BedrockLevelDat => "Bedrock level.dat (8-byte header, little-endian)",
             Self::JavaGzip => "gzip big-endian (Java .dat)",
+            Self::ZlibBigEndian => "zlib big-endian",
+            Self::ZlibLittleEndian => "zlib little-endian",
+            Self::GzipLittleEndian => "gzip little-endian",
             Self::RawBigEndian => "raw big-endian",
             Self::RawLittleEndian => "raw little-endian",
         }
@@ -49,6 +58,8 @@ pub enum DocumentError {
     },
     #[error("unknown NBT container in {path}; open it raw via `omt nbt --hex`")]
     UnknownFormat { path: PathBuf },
+    #[error("file exceeds the {limit}-byte NBT editor limit at {path}")]
+    TooLarge { path: PathBuf, limit: usize },
     #[error("save failed: {0}")]
     Save(String),
 }
@@ -66,106 +77,185 @@ pub struct NbtDocument {
     /// [`omt_nbt::ListHints`]) — honored on write so no-op saves stay
     /// byte-identical.
     pub list_hints: crate::ListHints,
+    /// Bytes beyond the declared length in a padded Bedrock level.dat.
+    pub padding: Vec<u8>,
+}
+
+fn check_size(path: &Path, size: u64) -> Result<(), DocumentError> {
+    if size > DOCUMENT_LIMIT as u64 {
+        return Err(DocumentError::TooLarge {
+            path: path.into(),
+            limit: DOCUMENT_LIMIT,
+        });
+    }
+    Ok(())
+}
+
+/// Refuse oversized files before allocating. The read itself has the same
+/// bound in case the file grows between the metadata check and the read.
+pub fn read_file(path: &Path) -> Result<Vec<u8>, DocumentError> {
+    let io = |source| DocumentError::Io {
+        path: path.into(),
+        source,
+    };
+    let meta = std::fs::metadata(path).map_err(io)?;
+    if !meta.is_file() {
+        return Err(io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "expected a regular file",
+        )));
+    }
+    check_size(path, meta.len())?;
+    let file = std::fs::File::open(path).map_err(io)?;
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(DOCUMENT_LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(io)?;
+    check_size(path, bytes.len() as u64)?;
+    Ok(bytes)
+}
+
+/// Read a regular file with the same byte limit as [`NbtDocument::load`].
+/// This entry point preserves OS errors for stores that work in terms of
+/// `io::Result` and reports over-limit inputs as invalid data.
+pub fn read_bounded(path: &Path) -> std::io::Result<Vec<u8>> {
+    read_file(path).map_err(|error| match error {
+        DocumentError::Io { source, .. } => source,
+        other => std::io::Error::new(std::io::ErrorKind::InvalidData, other),
+    })
 }
 
 impl NbtDocument {
     /// Load a file, sniffing its format.
     pub fn load(path: &Path) -> Result<Self, DocumentError> {
-        let bytes = std::fs::read(path).map_err(|source| DocumentError::Io { path: path.to_path_buf(), source })?;
-        Self::from_bytes(path, &bytes)
+        Self::from_bytes(path, &read_file(path)?)
     }
 
     /// Load a raw little-endian payload (caller knows the provenance).
     pub fn load_le(path: &Path) -> Result<Self, DocumentError> {
-        let bytes = std::fs::read(path).map_err(|source| DocumentError::Io { path: path.to_path_buf(), source })?;
-        let (nbt, _, list_hints) = crate::read_prefix_with_hints(&bytes, ByteOrder::Little)
-            .map_err(|source| DocumentError::Parse { path: path.to_path_buf(), source })?;
-        Ok(Self { path: path.to_path_buf(), format: NbtFormat::RawLittleEndian, nbt, bedrock_storage_version: 0, list_hints })
+        Self::from_order(path, &read_file(path)?, ByteOrder::Little)
     }
 
+    /// Decode exactly one editable root. Never truncate the rest of a multi-root stream on save.
+    pub fn from_order(path: &Path, bytes: &[u8], order: ByteOrder) -> Result<Self, DocumentError> {
+        check_size(path, bytes.len() as u64)?;
+        let (payload, container) =
+            Container::decode(bytes).map_err(|source| DocumentError::Parse {
+                path: path.into(),
+                source,
+            })?;
+        Self::payload(path, &payload, order, container)
+    }
+
+    fn payload(
+        path: &Path,
+        bytes: &[u8],
+        order: ByteOrder,
+        container: Container,
+    ) -> Result<Self, DocumentError> {
+        let parse = |source| DocumentError::Parse {
+            path: path.into(),
+            source,
+        };
+        let (nbt, n, list_hints) = crate::read_prefix_with_hints(bytes, order).map_err(parse)?;
+        if n != bytes.len() {
+            return Err(parse(crate::Error::TrailingData(bytes.len() - n)));
+        }
+        let format = match (container, order) {
+            (Container::Gzip, ByteOrder::Big) => NbtFormat::JavaGzip,
+            (Container::Gzip, ByteOrder::Little) => NbtFormat::GzipLittleEndian,
+            (Container::Zlib, ByteOrder::Big) => NbtFormat::ZlibBigEndian,
+            (Container::Zlib, ByteOrder::Little) => NbtFormat::ZlibLittleEndian,
+            (Container::Raw, ByteOrder::Big) => NbtFormat::RawBigEndian,
+            (Container::Raw, ByteOrder::Little) => NbtFormat::RawLittleEndian,
+        };
+        Ok(Self {
+            path: path.into(),
+            format,
+            nbt,
+            bedrock_storage_version: 0,
+            list_hints,
+            padding: Vec::new(),
+        })
+    }
+
+    pub fn from_level_dat(path: &Path, bytes: &[u8]) -> Result<Self, DocumentError> {
+        check_size(path, bytes.len() as u64)?;
+        let parse = |source| DocumentError::Parse {
+            path: path.into(),
+            source,
+        };
+        let header = bytes
+            .get(..8)
+            .ok_or_else(|| parse(crate::Error::BadLevelDatHeader("short header".into())))?;
+        let version = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+        let len = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
+        let payload = bytes[8..]
+            .get(..len)
+            .ok_or_else(|| parse(crate::Error::BadLevelDatHeader("truncated payload".into())))?;
+        let mut doc = Self::payload(path, payload, ByteOrder::Little, Container::Raw)?;
+        doc.bedrock_storage_version = version;
+        doc.format = NbtFormat::BedrockLevelDat;
+        doc.padding = bytes[8 + len..].to_vec();
+        Ok(doc)
+    }
+
+    /// Sniff the file format. Prefer LE for .mcstructure when both byte orders parse.
     pub fn from_bytes(path: &Path, bytes: &[u8]) -> Result<Self, DocumentError> {
-        // Bedrock level.dat: small u32 LE version + fitting length.
-        if crate::document::looks_like_bedrock_level_dat(bytes) {
-            let ld = BedrockLevelDat::parse(bytes)
-                .map_err(|source| DocumentError::Parse { path: path.to_path_buf(), source })?;
-            // level.dat payloads are written by the game through the same LE
-            // NBT codec — capture its empty-list types for faithful saves.
-            let list_hints = crate::read_prefix_with_hints(&bytes[8..], ByteOrder::Little)
-                .map(|(_, _, h)| h)
-                .unwrap_or_default();
-            return Ok(Self {
-                path: path.to_path_buf(),
-                format: NbtFormat::BedrockLevelDat,
-                nbt: ld.nbt,
-                bedrock_storage_version: ld.storage_version,
-                list_hints,
-            });
+        check_size(path, bytes.len() as u64)?;
+        if looks_like_bedrock_level_dat(bytes) {
+            return Self::from_level_dat(path, bytes);
         }
-        match Container::detect(bytes) {
-            Container::Gzip => {
-                let (payload, _) = Container::decode(bytes)
-                    .map_err(|source| DocumentError::Parse { path: path.to_path_buf(), source })?;
-                let (nbt, _, list_hints) = crate::read_prefix_with_hints(&payload, ByteOrder::Big)
-                    .map_err(|source| DocumentError::Parse { path: path.to_path_buf(), source })?;
-                Ok(Self { path: path.to_path_buf(), format: NbtFormat::JavaGzip, nbt, bedrock_storage_version: 0, list_hints })
-            }
-            Container::Raw => {
-                // Raw payloads are order-ambiguous at the byte level; default
-                // to big-endian (Java convention). Bedrock callers that know
-                // their provenance use [`NbtDocument::load_le`].
-                match crate::read_prefix_with_hints(bytes, ByteOrder::Big) {
-                    Ok((nbt, _, list_hints)) => Ok(Self {
-                        path: path.to_path_buf(),
-                        format: NbtFormat::RawBigEndian,
-                        nbt,
-                        bedrock_storage_version: 0,
-                        list_hints,
-                    }),
-                    Err(be_err) => match crate::read_prefix_with_hints(bytes, ByteOrder::Little) {
-                        Ok((nbt, _, list_hints)) => Ok(Self {
-                            path: path.to_path_buf(),
-                            format: NbtFormat::RawLittleEndian,
-                            nbt,
-                            bedrock_storage_version: 0,
-                            list_hints,
-                        }),
-                        Err(le_err) => Err(DocumentError::Parse {
-                            path: path.to_path_buf(),
-                            source: crate::Error::Container(format!(
-                                "neither byte order parses (BE: {be_err}; LE: {le_err})"
-                            )),
-                        }),
-                    },
-                }
-            }
-            Container::Zlib => Err(DocumentError::UnknownFormat { path: path.to_path_buf() }),
-        }
+        let container = Container::detect(bytes);
+        let decoded;
+        let payload = if container == Container::Raw {
+            bytes
+        } else {
+            decoded = Container::decode(bytes)
+                .map_err(|source| DocumentError::Parse {
+                    path: path.into(),
+                    source,
+                })?
+                .0;
+            &decoded
+        };
+        let (first, second) = if path
+            .extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case("mcstructure"))
+        {
+            (ByteOrder::Little, ByteOrder::Big)
+        } else {
+            (ByteOrder::Big, ByteOrder::Little)
+        };
+        Self::payload(path, payload, first, container).or_else(|original| {
+            Self::payload(path, payload, second, container).map_err(|_| original)
+        })
     }
 
-    /// Serialize in the original format.
+    /// Serialize in the original format, including empty-list type hints.
     pub fn to_bytes(&self) -> Result<Vec<u8>, DocumentError> {
-        match self.format {
-            NbtFormat::BedrockLevelDat => {
-                let ld = BedrockLevelDat {
-                    storage_version: self.bedrock_storage_version,
-                    nbt: self.nbt.clone(),
-                };
-                ld.serialize().map_err(|e| DocumentError::Save(e.to_string()))
+        use NbtFormat::*;
+        let order = match self.format {
+            JavaGzip | ZlibBigEndian | RawBigEndian => ByteOrder::Big,
+            _ => ByteOrder::Little,
+        };
+        let payload = crate::write_with_list_hints(&self.nbt, order, &self.list_hints)
+            .map_err(|e| DocumentError::Save(e.to_string()))?;
+        Ok(match self.format {
+            BedrockLevelDat => {
+                let len = u32::try_from(payload.len())
+                    .map_err(|_| DocumentError::Save("level.dat is too large".into()))?;
+                let mut out = Vec::with_capacity(8 + payload.len() + self.padding.len());
+                out.extend(self.bedrock_storage_version.to_le_bytes());
+                out.extend(len.to_le_bytes());
+                out.extend(payload);
+                out.extend(&self.padding);
+                out
             }
-            NbtFormat::JavaGzip => {
-                let payload = crate::write_with_list_hints(&self.nbt, ByteOrder::Big, &self.list_hints)
-                    .map_err(|e| DocumentError::Save(e.to_string()))?;
-                Ok(Container::Gzip.encode(&payload))
-            }
-            NbtFormat::RawBigEndian => {
-                crate::write_with_list_hints(&self.nbt, ByteOrder::Big, &self.list_hints)
-                    .map_err(|e| DocumentError::Save(e.to_string()))
-            }
-            NbtFormat::RawLittleEndian => {
-                crate::write_with_list_hints(&self.nbt, ByteOrder::Little, &self.list_hints)
-                    .map_err(|e| DocumentError::Save(e.to_string()))
-            }
-        }
+            JavaGzip | GzipLittleEndian => Container::Gzip.encode(&payload),
+            ZlibBigEndian | ZlibLittleEndian => Container::Zlib.encode(&payload),
+            _ => payload,
+        })
     }
 
     /// Save safely: backup the original once, write a temp file, rename over.
@@ -189,18 +279,22 @@ impl NbtDocument {
         let mut backup_created = None;
         let backup_path = dir.join(format!("{file_name}.omt_backup"));
         if target.exists() && !backup_path.exists() {
-            std::fs::copy(target, &backup_path)
-                .map_err(|source| DocumentError::Io { path: backup_path.clone(), source })?;
+            std::fs::copy(target, &backup_path).map_err(|source| DocumentError::Io {
+                path: backup_path.clone(),
+                source,
+            })?;
             backup_created = Some(backup_path);
         }
 
-        // Atomic-ish write: temp + rename.
-        let tmp = dir.join(format!(".{file_name}.omt_tmp"));
-        std::fs::write(&tmp, &bytes).map_err(|source| DocumentError::Io { path: tmp.clone(), source })?;
-        std::fs::rename(&tmp, target).map_err(|source| DocumentError::Io {
-            path: target.to_path_buf(),
+        use std::io::Write;
+        let io = |source| DocumentError::Io {
+            path: target.into(),
             source,
-        })?;
+        };
+        let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(io)?;
+        tmp.write_all(&bytes).map_err(io)?;
+        tmp.as_file().sync_all().map_err(io)?;
+        tmp.persist(target).map_err(|e| io(e.error))?;
         Ok(backup_created)
     }
 
@@ -221,12 +315,13 @@ fn looks_like_bedrock_level_dat(bytes: &[u8]) -> bool {
     }
     let ver = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
     let len = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
-    (1..=64).contains(&ver) && 8 + len <= bytes.len() + 16 && bytes.get(8) == Some(&0x0a)
+    (1..=64).contains(&ver) && len <= bytes.len().saturating_add(8) && bytes.get(8) == Some(&0x0a)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::BedrockLevelDat;
 
     fn tmp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("omt-doc-{tag}-{}", std::process::id()));
@@ -240,7 +335,10 @@ mod tests {
         let dir = tmp_dir("be");
         let original = BedrockLevelDat {
             storage_version: 10,
-            nbt: Nbt { name: "".into(), tag: Tag::Compound(vec![("LevelName".into(), Tag::String("T".into()))]) },
+            nbt: Nbt {
+                name: "".into(),
+                tag: Tag::Compound(vec![("LevelName".into(), Tag::String("T".into()))]),
+            },
         }
         .serialize()
         .unwrap();
@@ -250,8 +348,7 @@ mod tests {
         let mut doc = NbtDocument::load(&path).unwrap();
         assert_eq!(doc.format, NbtFormat::BedrockLevelDat);
         // Direct mutation for this test; the edit engine is covered in edit.rs.
-        doc.root_mut()
-            .insert("BonusChest", Tag::Byte(1)); // direct mutation is fine for this test
+        doc.root_mut().insert("BonusChest", Tag::Byte(1)); // direct mutation is fine for this test
         let backup = doc.save().unwrap();
         assert!(backup.is_some(), "first save creates a backup");
         let saved = std::fs::read(&path).unwrap();
@@ -269,7 +366,13 @@ mod tests {
     fn java_gzip_roundtrip_preserves_container() {
         let dir = tmp_dir("je");
         let payload = crate::write(
-            &Nbt { name: "".into(), tag: Tag::Compound(vec![("Data".into(), Tag::Compound(vec![("v".into(), Tag::Int(7))]))]) },
+            &Nbt {
+                name: "".into(),
+                tag: Tag::Compound(vec![(
+                    "Data".into(),
+                    Tag::Compound(vec![("v".into(), Tag::Int(7))]),
+                )]),
+            },
             ByteOrder::Big,
         )
         .unwrap();
@@ -281,7 +384,11 @@ mod tests {
         doc.root_mut().insert("Seen", Tag::Long(1));
         doc.save().unwrap();
         let raw = std::fs::read(&path).unwrap();
-        assert_eq!(Container::detect(&raw), Container::Gzip, "container preserved");
+        assert_eq!(
+            Container::detect(&raw),
+            Container::Gzip,
+            "container preserved"
+        );
         let re = NbtDocument::load(&path).unwrap();
         assert_eq!(re.nbt.tag.get("Data").unwrap().get("v"), Some(&Tag::Int(7)));
         assert_eq!(re.nbt.tag.get("Seen"), Some(&Tag::Long(1)));
@@ -294,7 +401,10 @@ mod tests {
         let path = dir.join("level.dat");
         let original = BedrockLevelDat {
             storage_version: 10,
-            nbt: Nbt { name: "".into(), tag: Tag::Compound(vec![]) },
+            nbt: Nbt {
+                name: "".into(),
+                tag: Tag::Compound(vec![]),
+            },
         }
         .serialize()
         .unwrap();
@@ -303,7 +413,10 @@ mod tests {
         doc.root_mut().insert("a", Tag::Byte(1));
         assert!(doc.save().unwrap().is_some());
         doc.root_mut().insert("b", Tag::Byte(2));
-        assert!(doc.save().unwrap().is_none(), "second save keeps the first backup");
+        assert!(
+            doc.save().unwrap().is_none(),
+            "second save keeps the first backup"
+        );
         let backup = std::fs::read(dir.join("level.dat.omt_backup")).unwrap();
         assert_eq!(backup, original, "backup still the pristine original");
         std::fs::remove_dir_all(&dir).unwrap();
@@ -312,19 +425,61 @@ mod tests {
     #[test]
     fn raw_defaults_be_with_explicit_le_override() {
         // Raw payloads are byte-level ambiguous; detection defaults to BE.
-        let be = crate::write(&Nbt { name: "".into(), tag: Tag::Int(1) }, ByteOrder::Big).unwrap();
+        let be = crate::write(
+            &Nbt {
+                name: "".into(),
+                tag: Tag::Int(1),
+            },
+            ByteOrder::Big,
+        )
+        .unwrap();
         let doc = NbtDocument::from_bytes(Path::new("x"), &be).unwrap();
         assert_eq!(doc.format, NbtFormat::RawBigEndian);
 
         // Known-LE callers (Bedrock contexts) can force the order.
         let dir = tmp_dir("le");
         let path = dir.join("raw.nbt");
-        std::fs::write(&path, crate::write(&Nbt { name: "".into(), tag: Tag::Compound(vec![("v".into(), Tag::Int(9))]) }, ByteOrder::Little).unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            crate::write(
+                &Nbt {
+                    name: "".into(),
+                    tag: Tag::Compound(vec![("v".into(), Tag::Int(9))]),
+                },
+                ByteOrder::Little,
+            )
+            .unwrap(),
+        )
+        .unwrap();
         let doc = NbtDocument::load_le(&path).unwrap();
         assert_eq!(doc.format, NbtFormat::RawLittleEndian);
         doc.save().unwrap();
         let re = NbtDocument::load_le(&path).unwrap();
         assert_eq!(re.nbt.tag.get("v"), Some(&Tag::Int(9)));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod read_limit_tests {
+    use super::*;
+
+    #[test]
+    fn oversized_input_is_rejected_before_parsing() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        file.as_file().set_len(DOCUMENT_LIMIT as u64 + 1).unwrap();
+        assert!(matches!(NbtDocument::load(file.path()), Err(DocumentError::TooLarge { .. })));
+        assert!(matches!(NbtDocument::load_le(file.path()), Err(DocumentError::TooLarge { .. })));
+        assert_eq!(read_bounded(file.path()).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        assert!(check_size(file.path(), DOCUMENT_LIMIT as u64).is_ok());
+    }
+
+    #[test]
+    fn bounded_reader_preserves_os_errors_and_exact_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("level.dat");
+        assert_eq!(read_bounded(&path).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        std::fs::write(&path, [0, 2, 4]).unwrap();
+        assert_eq!(read_bounded(&path).unwrap(), [0, 2, 4]);
     }
 }

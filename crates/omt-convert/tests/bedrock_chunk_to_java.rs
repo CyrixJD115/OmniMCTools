@@ -221,6 +221,24 @@ use omt_world::{BedrockBiomeSlot, BlockState, Chunk, Slice};
     }
 
     #[test]
+    fn folded_biomes_remap_later_indices_against_the_compacted_palette() {
+        let mut chunk = bedrock_column();
+        // XZY planes: unknown, unknown, plains, plains. Both unknown
+        // IDs map to ocean, moving plains from palette index 2 to 1.
+        chunk.bedrock_biomes.as_mut().unwrap()[4] = BedrockBiomeSlot::Storage {
+            palette: vec![77777, 88888, 1],
+            indices: Some((0..4096).map(|i| (i / 1024).min(2) as u16).collect()),
+            bits: 2,
+        };
+        let w = convert(&chunk);
+        let root = omt_nbt::read(&w.chunk_nbt, ByteOrder::Big).unwrap();
+        let java = omt_convert::parse_java_chunk(&root).unwrap();
+        let biomes = java.sections[&0].biomes.as_ref().unwrap();
+        assert_eq!(biomes.palette, ["minecraft:ocean", "minecraft:plains"]);
+        assert_eq!(&biomes.cells[..4], &[0, 0, 1, 1]);
+    }
+
+    #[test]
     fn non_existent_slots_chain_to_the_storage_below() {
         let mut chunk = bedrock_column();
         // Make slot 0 NonExistent so it chains down to the uniform slot 4.

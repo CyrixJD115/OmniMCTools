@@ -52,7 +52,7 @@ fn difficulty(v: i64) -> String {
 }
 
 fn day_time(t: i64) -> String {
-    let day = t / 24_000;
+    let day = t.div_euclid(24_000);
     let tod = t.rem_euclid(24_000);
     let h = (tod / 1000 + 6) % 24;
     let m = (tod % 1000) * 60 / 1000;
@@ -65,10 +65,11 @@ pub fn level_info(store: &Store, summary: &omt_world::detect::WorldSummary) -> L
     let f = &mut info.facts;
     f.push(("Level name".into(), summary.name.clone()));
     f.push(("Level path".into(), summary.root.display().to_string()));
-    let (data, java) = match store {
-        Store::Java(w) => (w.level_dat.tag.get("Data").cloned().unwrap_or_else(|| w.level_dat.tag.clone()), true),
-        Store::Bedrock(w) => (w.level_dat.nbt.tag.clone(), false),
+    let (data, settings) = match store {
+        Store::Java(w) => (w.level_dat.tag.get("Data").unwrap_or(&w.level_dat.tag), Some(omt_convert::level::read_java_settings(&w.root))),
+        Store::Bedrock(w) => (&w.level_dat.nbt.tag, None),
     };
+    let java = settings.is_some();
     let get = |k: &str| data.get(k);
     let num = |k: &str| get(k).and_then(Tag::as_i64);
     if java {
@@ -82,7 +83,7 @@ pub fn level_info(store: &Store, summary: &omt_world::detect::WorldSummary) -> L
         if let Some(dv) = num("DataVersion") {
             f.push(("DataVersion".into(), dv.to_string()));
         }
-        let seed = get("WorldGenSettings").and_then(|w| w.get("seed")).and_then(Tag::as_i64).or_else(|| num("RandomSeed"));
+        let seed = settings.as_ref().and_then(|s| s.seed).or_else(|| get("WorldGenSettings").and_then(|w| w.get("seed")).and_then(Tag::as_i64)).or_else(|| num("RandomSeed"));
         if let Some(s) = seed {
             f.push(("World seed".into(), s.to_string()));
         }
@@ -105,28 +106,38 @@ pub fn level_info(store: &Store, summary: &omt_world::detect::WorldSummary) -> L
             f.push(("Game type".into(), game_mode(g)));
         }
     }
-    if let Some(d) = num("Difficulty") {
+    if let Some(d) = settings.as_ref().and_then(|s| s.difficulty).map(i64::from).or_else(|| num("Difficulty")) {
         f.push(("Difficulty".into(), difficulty(d)));
     }
-    if let (Some(x), Some(y), Some(z)) = (num("SpawnX"), num("SpawnY"), num("SpawnZ")) {
+    if let Some(Tag::IntArray(pos)) = get("spawn").and_then(|t| t.get("pos"))
+        && let [x,y,z] = pos.as_slice() {
+        f.push(("World spawn".into(), format!("{x}, {y}, {z}")));
+    } else if let (Some(x), Some(y), Some(z)) = (num("SpawnX"), num("SpawnY"), num("SpawnZ")) {
         f.push(("World spawn".into(), format!("{x}, {y}, {z}")));
     }
-    if let Some(t) = num("DayTime").or_else(|| num("Time")) {
+    let day_ticks = if java { settings.as_ref().and_then(|s| s.day_time).or_else(|| num("DayTime")) } else { num("Time") };
+    if let Some(t) = day_ticks {
         f.push(("Time".into(), day_time(t)));
     }
-    if let Some(t) = num("Time").or_else(|| num("currentTick")) {
+    if let Some(t) = num(if java { "Time" } else { "currentTick" }) {
         f.push(("World age".into(), format!("{} ticks ({:.1} h)", t, t as f64 / 72_000.0)));
     }
     let lp = num("LastPlayed");
     if let Some(lp) = lp {
         // Java stores milliseconds, Bedrock seconds.
         let secs = if java { lp / 1000 } else { lp };
-        f.push(("Last played".into(), format!("{} (unix)", secs)));
+        if let Some(time) = chrono::DateTime::from_timestamp(secs, 0) {
+            f.push(("Last played".into(), time.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M %:z").to_string()));
+        }
     }
-    let rain = num("raining").map(|v| v != 0).or_else(|| get("rainLevel").and_then(|t| if let Tag::Float(v) = t { Some(*v > 0.0) } else { None }));
+    let weather = settings.as_ref().and_then(|s| s.weather.as_ref());
+    let rain = weather.map(|w| w.raining).or_else(|| num("raining").map(|v| v != 0)).or_else(|| get("rainLevel").and_then(|t| if let Tag::Float(v) = t { Some(*v > 0.0) } else { None }));
     if let Some(r) = rain {
-        let thunder = num("thundering").is_some_and(|v| v != 0) || get("lightningLevel").is_some_and(|t| matches!(t, Tag::Float(v) if *v > 0.0));
+        let thunder = weather.is_some_and(|w| w.thundering) || num("thundering").is_some_and(|v| v != 0) || get("lightningLevel").is_some_and(|t| matches!(t, Tag::Float(v) if *v > 0.0));
         f.push(("Weather".into(), if thunder { "Thunderstorm" } else if r { "Rain" } else { "Clear" }.into()));
+    }
+    if get("hardcore").is_none() && let Some(hardcore) = settings.as_ref().and_then(|s| s.hardcore) {
+        f.push(("Hardcore".into(), if hardcore { "Yes" } else { "No" }.into()));
     }
     for (k, label) in [("hardcore", "Hardcore"), ("allowCommands", "Cheats"), ("commandsEnabled", "Cheats")] {
         if let Some(v) = num(k) {
@@ -206,6 +217,9 @@ pub enum ListMsg {
     SelectPlayer(usize),
     NameDraft(String),
     SaveName,
+    Lookup,
+    Resolved(String, String, Result<String, String>),
+    PlayerPage(usize),
     GoTo(u8, f64, f64),
     Copy(String),
     HighlightBiome(String),
@@ -230,6 +244,8 @@ pub struct ListState {
     pub entities: String,
     pub registry: String,
     pub selected: Option<usize>,
+    pub looking_up: bool,
+    pub player_page: usize,
     pub name_draft: String,
 }
 
@@ -245,7 +261,7 @@ impl ListState {
     }
     pub fn set(&mut self, l: Lists, s: String) {
         match l {
-            Lists::Players => self.players = s,
+            Lists::Players => { self.players = s; self.player_page = 0; },
             Lists::Biomes => self.biomes = s,
             Lists::Blocks => self.blocks = s,
             Lists::Entities => self.entities = s,
@@ -261,13 +277,9 @@ fn hit(q: &str, s: &str) -> bool {
 const DIMS: [&str; 3] = ["Overworld", "Nether", "End"];
 
 /// The **Server players** tab.
-pub fn players_tab<'a, M: Clone + 'a>(players: &'a [PlayerInfo], st: &'a ListState, on: impl Fn(ListMsg) -> M + Clone + 'a) -> Element<'a, M> {
+pub fn players_tab<'a, M: Clone + 'a>(players: &'a [PlayerInfo], java: bool, st: &'a ListState, on: impl Fn(ListMsg) -> M + Clone + 'a) -> Element<'a, M> {
     let o = on.clone();
     let mut col = column![search("Search players", &st.players, move |s| o(ListMsg::Search(Lists::Players, s))), note(format!("{} players", players.len()))].spacing(6);
-    for (i, p) in players.iter().enumerate().filter(|(_, p)| hit(&st.players, &p.label()) || p.ids().iter().any(|id| hit(&st.players, id))) {
-        let sub = format!("{} · {:.0}, {:.0}, {:.0}", DIMS.get(p.dim as usize).unwrap_or(&"?"), p.x, p.y, p.z);
-        col = col.push(panelui::item(panelui::two_line(p.label(), sub), st.selected == Some(i), on(ListMsg::SelectPlayer(i))));
-    }
     if let Some(p) = st.selected.and_then(|i| players.get(i)) {
         col = col.push(heading("PLAYER"));
         col = col.push(kv("Name", p.name.clone().unwrap_or_else(|| "(unknown)".into())));
@@ -306,7 +318,33 @@ pub fn players_tab<'a, M: Clone + 'a>(players: &'a [PlayerInfo], st: &'a ListSta
             .spacing(4)
             .align_y(Alignment::Center),
         );
-        col = col.push(note("Names are kept in player_names.txt (uNmINeD playernames.txt format)."));
+        if java && crate::mojang::uuid(&p.id).is_some() {
+            col = col.push(panelui::action(if st.looking_up { "Looking up…" } else { "Look up on Mojang" },
+                (!st.looking_up).then(|| on(ListMsg::Lookup))))
+                .push(note("Sends this UUID to Mojang. Results are cached for 24 hours. Save to keep a local alias."));
+        }
+        if let Some(name) = &p.name {
+            col = col.push(panelui::action("Copy ID and name", Some(on(ListMsg::Copy(format!("{} {name}",p.id))))));
+        }
+    }
+    const PAGE:usize=40;
+    let q = st.players.trim().to_lowercase();
+    let matches: Vec<_> = players.iter().enumerate().filter(|(_,p)| {
+        q.is_empty() || p.label().to_lowercase().contains(&q) || p.ids().iter().any(|id| id.to_lowercase().contains(&q))
+    }).collect();
+    let pages = matches.len().div_ceil(PAGE).max(1);
+    let page = st.player_page.min(pages-1);
+    if pages>1 {
+        col=col.push(row![
+            panelui::action("Previous",page.checked_sub(1).map(|n| on(ListMsg::PlayerPage(n)))),
+            text(format!("{} / {pages}",page+1)).size(12),
+            panelui::action("Next",(page+1<pages).then(||on(ListMsg::PlayerPage(page+1)))),
+        ].align_y(Alignment::Center).spacing(6));
+    }
+    if matches.is_empty() { col=col.push(note("No matching players")); }
+    for (i,p) in matches.into_iter().skip(page*PAGE).take(PAGE) {
+        let sub = format!("{} · {:.0}, {:.0}, {:.0}", DIMS.get(p.dim as usize).unwrap_or(&"?"), p.x, p.y, p.z);
+        col = col.push(panelui::item(panelui::two_line(p.label(), sub), st.selected == Some(i), on(ListMsg::SelectPlayer(i))));
     }
     col.into()
 }

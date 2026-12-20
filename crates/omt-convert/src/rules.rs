@@ -373,6 +373,7 @@ fn rule_output(rule: &BlockRule, states_dropped: bool) -> MappedBlock {
 ///   of a shared block): name survives, properties drop with a loss row.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReverseBlockRules {
+    pub(crate) biomes: BTreeMap<i32, String>,
     states: BTreeMap<String, BlockState>,
     names: BTreeMap<String, String>,
     /// Bedrock name → every (Bedrock states, Java state) pair, for the
@@ -406,7 +407,7 @@ fn is_default_like(v: &str) -> bool {
 
 impl ReverseBlockRules {
     pub fn build(rules: &RegistryRules) -> Self {
-        let mut out = Self::default();
+        let mut out = Self { biomes: rules.biome_names(), ..Default::default() };
         for (java_key, rule) in &rules.block_rules {
             out.names.entry(rule.name.clone()).or_insert_with(|| java_key.clone());
         }

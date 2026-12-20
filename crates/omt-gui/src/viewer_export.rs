@@ -57,13 +57,21 @@ pub fn compose(ctl: &MapController) -> Option<(u32, u32, Vec<u8>)> {
     any.then_some((w, h, out))
 }
 
+fn staging_file(path: &std::path::Path) -> Result<tempfile::NamedTempFile,String> {
+    let dir=path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())
+}
+
 pub fn write_png(path: &std::path::Path, w: u32, h: u32, rgba: &[u8]) -> Result<(), String> {
-    let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
-    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+    let tmp = staging_file(path)?;
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(tmp.as_file()), w, h);
     enc.set_color(png::ColorType::Rgba);
     enc.set_depth(png::BitDepth::Eight);
     let mut wr = enc.write_header().map_err(|e| e.to_string())?;
-    wr.write_image_data(rgba).map_err(|e| e.to_string())
+    wr.write_image_data(rgba).map_err(|e| e.to_string())?;
+    wr.finish().map_err(|e| e.to_string())?;
+    tmp.persist(path).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 // ------------------------------------------------------------ area export
@@ -146,7 +154,7 @@ pub struct ExportState {
 
 impl Default for ExportState {
     fn default() -> Self {
-        Self { area: Area::View, zoom: Zoom(0), min: ("-512".into(), "-512".into()), max: ("511".into(), "511".into()), background: String::new(), trim: true, busy: None, status: String::new(), web_detail: 0, web_changed_only: true, web_grid: false, web_players: true }
+        Self { area: Area::View, zoom: Zoom(0), min: ("-512".into(), "-512".into()), max: ("511".into(), "511".into()), background: String::new(), trim: true, busy: None, status: String::new(), web_detail: 0, web_changed_only: true, web_grid: false, web_players: false }
     }
 }
 
@@ -183,6 +191,16 @@ pub const MAX_EXPORT_EDGE: u64 = 65_536;
 
 /// Resolve the form into a job (`Err` = message for the user).
 pub fn resolve(st: &ExportState, ctl: &MapController) -> Result<AreaJob, String> {
+    let job = resolve_bounds(st, ctl, false)?;
+    let (w, h) = job.px_size();
+    if w > MAX_EXPORT_EDGE || h > MAX_EXPORT_EDGE {
+        return Err(format!("{w}×{h} px is too large (max {MAX_EXPORT_EDGE} per edge) — zoom out"));
+    }
+    Ok(job)
+}
+
+/// Web maps render a tile at a time and have an independent tile limit.
+pub fn resolve_bounds(st: &ExportState, ctl: &MapController, web: bool) -> Result<AreaJob, String> {
     let map = ctl.map.as_ref().ok_or("the map is still loading")?;
     let (mut x0, mut z0, mut x1, mut z1) = match st.area {
         Area::View => {
@@ -194,7 +212,7 @@ pub fn resolve(st: &ExportState, ctl: &MapController) -> Result<AreaJob, String>
             (a as i64 * 16, b as i64 * 16, (c as i64 + 1) * 16, (d as i64 + 1) * 16)
         }
         Area::Custom => {
-            let p = |s: &str| s.trim().parse::<i64>().map_err(|_| format!("“{s}” is not a block coordinate"));
+            let p = |s: &str| s.trim().parse::<i32>().map(i64::from).map_err(|_| format!("“{s}” is not a block coordinate"));
             let (a, b, c, d) = (p(&st.min.0)?, p(&st.min.1)?, p(&st.max.0)?, p(&st.max.1)?);
             (a.min(c), b.min(d), a.max(c) + 1, b.max(d) + 1)
         }
@@ -207,20 +225,19 @@ pub fn resolve(st: &ExportState, ctl: &MapController) -> Result<AreaJob, String>
         x1 = x1.min((c as i64 + 1) * 16);
         z1 = z1.min((d as i64 + 1) * 16);
     }
+    if [x0,x1,z0,z1].iter().any(|v| v.unsigned_abs() > 30_000_016) {
+        return Err("The area extends beyond Minecraft’s coordinate range".into());
+    }
     if x1 <= x0 || z1 <= z0 {
         return Err("the area holds no chunks".into());
     }
     let background = match st.background.trim() {
+        _ if web => None,
         "" => None,
         s => Some(crate::panelui::parse_color(s).ok_or("background: use #rrggbb or leave empty for transparent")?),
     };
     let (level, scale) = st.zoom.level_scale();
-    let job = AreaJob { x0, z0, x1, z1, level, scale, background };
-    let (w, h) = job.px_size();
-    if w > MAX_EXPORT_EDGE || h > MAX_EXPORT_EDGE {
-        return Err(format!("{w}×{h} px is too large (max {MAX_EXPORT_EDGE} per edge) — zoom out"));
-    }
-    Ok(job)
+    Ok(AreaJob { x0, z0, x1, z1, level, scale, background })
 }
 
 /// How to render an export: the map's options, style and CPU budget.
@@ -236,6 +253,9 @@ pub fn export_area(src: &MapSource, look: Look, job: AreaJob, path: &std::path::
     let Look { opts, style, threads } = look;
     let (w, h) = job.px_size();
     let format = Format::of(path);
+    let tmp=staging_file(path)?;
+    let destination=path;
+    let path=tmp.path();
     let mut sink = match format {
         Format::Png => {
             let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
@@ -274,9 +294,11 @@ pub fn export_area(src: &MapSource, look: Look, job: AreaJob, path: &std::path::
                 })
                 .collect()
         });
-        // Output rows covered by this tile row.
+        if cancelled() { return Err("cancelled".into()); }
+        // Row sampling is anchored at job.z0. Round BOTH ends up to avoid
+        // duplicating a scanline when an unaligned crop crosses a tile seam.
         let tile_z0 = tz * span_blocks;
-        let first = ((job.z0.max(tile_z0) - job.z0) / bpp) as usize;
+        let first = ((job.z0.max(tile_z0) - job.z0 + bpp - 1) / bpp) as usize;
         let last = ((job.z1.min(tile_z0 + span_blocks) - job.z0 + bpp - 1) / bpp) as usize;
         let bg = job.background.map(|c| [c[0], c[1], c[2], 255]);
         let mut line = vec![0u8; row_px * 4];
@@ -329,7 +351,9 @@ pub fn export_area(src: &MapSource, look: Look, job: AreaJob, path: &std::path::
         }
         (Sink::Buffer(_), Format::Png) => unreachable!("PNG always streams"),
     }
-    Ok(format!("exported {w}×{h} px to {}", path.display()))
+    if cancelled() { return Err("cancelled".into()); }
+    tmp.persist(destination).map_err(|e|e.to_string())?;
+    Ok(format!("exported {w}×{h} px to {}", destination.display()))
 }
 
 /// Non-PNG formats are encoded from memory: cap their size.
@@ -395,9 +419,15 @@ mod tests {
         let src = MapSource::java(&w, 0).unwrap();
         let (a, b, c, d) = src.chunks().core_bounds(0.02).unwrap();
         let job = AreaJob { x0: a as i64 * 16, z0: b as i64 * 16, x1: (c as i64 + 1) * 16, z1: (d as i64 + 1) * 16, level: 1, scale: 1, background: Some([10, 20, 30]) };
+        // Straddle a tile seam at a non-aligned min Z, then confirm that
+        // cancellation does not overwrite an existing output.
+        let job = AreaJob { z0: job.z0 + 1, ..job };
         let out = std::env::temp_dir().join(format!("omt-export-{}.png", std::process::id()));
         let look = Look { opts: RenderOptions { relief: false, ..Default::default() }, style: StyleParams::default(), threads: 2 };
         let msg = export_area(&src, look, job, &out, &AtomicBool::new(false), &AtomicU64::new(0)).unwrap();
+        let before=std::fs::read(&out).unwrap();
+        assert!(export_area(&src, look, job, &out, &AtomicBool::new(true), &AtomicU64::new(0)).is_err());
+        assert_eq!(std::fs::read(&out).unwrap(),before);
         let dec = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&out).unwrap()));
         let r = dec.read_info().unwrap();
         let (w, h) = job.px_size();

@@ -8,8 +8,9 @@
 //! **Close/discard** deletes the copy.
 
 use std::io::{Read, Write};
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+
 
 use thiserror::Error;
 
@@ -25,6 +26,10 @@ pub enum WorkspaceError {
     Archive { path: PathBuf, reason: String },
     #[error("no level.dat found inside {0}")]
     NoWorld(PathBuf),
+    #[error("refusing to copy {0} into itself")]
+    RecursiveCopy(PathBuf),
+    #[error("world contains a link or special file at {0}; use a regular copy")]
+    SpecialFile(PathBuf),
 }
 
 pub type WorkspaceResult<T> = Result<T, WorkspaceError>;
@@ -76,6 +81,7 @@ pub struct Workspace {
     kind: OriginKind,
     /// The workspace directory (owned; removed by [`Workspace::discard`]).
     dir: PathBuf,
+    lock: Option<File>,
     /// The world root inside `dir` (the folder holding `level.dat`).
     root: PathBuf,
 }
@@ -87,27 +93,44 @@ impl Workspace {
             .file_stem()
             .map(|s| sanitize(&s.to_string_lossy()))
             .unwrap_or_else(|| "world".into());
-        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-        let dir = base.join(format!("{stem}-{stamp}"));
-        std::fs::create_dir_all(&dir).map_err(io(&dir))?;
-        let result = if origin.is_dir() {
-            copy_dir(origin, &dir).map(|()| (OriginKind::Folder, dir.clone()))
-        } else if is_archive(origin) {
-            extract(origin, &dir).and_then(|()| {
-                find_world_root(&dir)
-                    .map(|r| (OriginKind::Archive, r))
-                    .ok_or_else(|| WorkspaceError::NoWorld(origin.to_path_buf()))
-            })
-        } else {
-            Err(WorkspaceError::NoWorld(origin.to_path_buf()))
-        };
-        match result {
-            Ok((kind, root)) => Ok(Self { origin: origin.to_path_buf(), kind, dir, root }),
-            Err(e) => {
-                let _ = std::fs::remove_dir_all(&dir);
-                Err(e)
-            }
+        fs::create_dir_all(base).map_err(io(base))?;
+        if origin.is_dir() {
+            reject_inside(origin, base)?;
         }
+        let tmp = tempfile::Builder::new().prefix(&format!("{stem}-")).tempdir_in(base).map_err(io(base))?;
+        let data = tmp.path().join("data");
+        fs::create_dir(&data).map_err(io(&data))?;
+        let (kind, root) = if origin.is_dir() {
+            if !origin.join("level.dat").is_file() {
+                return Err(WorkspaceError::NoWorld(origin.to_path_buf()));
+            }
+            copy_contents(origin, &data)?;
+            (OriginKind::Folder, data)
+        } else if is_archive(origin) {
+            extract(origin, &data)?;
+            let root = find_world_root(&data).ok_or_else(|| WorkspaceError::NoWorld(origin.to_path_buf()))?;
+            (OriginKind::Archive, root)
+        } else {
+            return Err(WorkspaceError::NoWorld(origin.to_path_buf()));
+        };
+        Ok(Self { origin: origin.to_path_buf(), kind, dir: tmp.keep(), root, lock: None })
+    }
+
+    /// Advertise an editable GUI copy only after a complete, successful open.
+    /// The lock disappears on process death. No origin path from disk is trusted.
+    pub fn enable_recovery(&mut self) -> WorkspaceResult<()> {
+        let marker = self.dir.join("omt-session");
+        let mut f = File::create_new(&marker).map_err(io(&marker))?;
+        fs2::FileExt::try_lock_exclusive(&f).map_err(io(&marker))?;
+        f.write_all(b"omt-session-v1").map_err(io(&marker))?;
+        f.sync_all().map_err(io(&marker))?;
+        self.lock = Some(f);
+        Ok(())
+    }
+
+    /// Preserve an interrupted session on shutdown. Explicit Close always discards.
+    pub fn preserve(mut self) {
+        self.dir.clear();
     }
 
     pub fn origin(&self) -> &Path {
@@ -129,16 +152,26 @@ impl Workspace {
     pub fn save(&self) -> WorkspaceResult<PathBuf> {
         let backup = sibling(&self.origin, ".omt_backup");
         let staging = sibling(&self.origin, ".omt_saving");
-        remove_any(&staging)?;
+        // A previous interrupted save may have left the only usable copy.
+        if staging.try_exists().map_err(io(&staging))? || !self.origin.try_exists().map_err(io(&self.origin))? {
+            return Err(WorkspaceError::Io {
+                path: self.origin.clone(),
+                source: std::io::Error::other("missing original or unfinished .omt_saving file; use Save As"),
+            });
+        }
         match self.kind {
-            OriginKind::Folder => copy_dir(&self.root, &staging)?,
-            OriginKind::Archive => write_archive(&self.root, &staging)?,
+            OriginKind::Folder => export_folder(&self.root, &staging)?,
+            // Preserve the wrapper and sibling files of a nested Java ZIP.
+            OriginKind::Archive => write_archive(&self.dir.join("data"), &staging)?,
         }
         remove_any(&backup)?;
         if self.origin.exists() {
             std::fs::rename(&self.origin, &backup).map_err(io(&self.origin))?;
         }
-        std::fs::rename(&staging, &self.origin).map_err(io(&self.origin))?;
+        if let Err(source) = fs::rename(&staging, &self.origin) {
+            let _ = fs::rename(&backup, &self.origin);
+            return Err(io(&self.origin)(source));
+        }
         Ok(backup)
     }
 
@@ -151,13 +184,48 @@ impl Workspace {
                 source: std::io::Error::new(std::io::ErrorKind::AlreadyExists, "destination exists"),
             });
         }
-        if is_archive(dest) { write_archive(&self.root, dest) } else { copy_dir(&self.root, dest) }
+        if is_archive(dest) { write_archive(&self.root, dest) } else { export_folder(&self.root, dest) }
     }
 
     /// Delete the workspace copy (UMT "Close" without saving).
-    pub fn discard(self) -> WorkspaceResult<()> {
-        remove_any(&self.dir)
+    pub fn discard(mut self) -> WorkspaceResult<()> {
+        self.lock.take();
+        remove_any(&std::mem::take(&mut self.dir))
     }
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        self.lock.take();
+        if !self.dir.as_os_str().is_empty() {
+            let _ = remove_any(&self.dir);
+        }
+    }
+}
+
+/// Find completed, inactive session copies. Recover by opening the returned
+/// world as a new session or exporting it. Never overwrite the original.
+pub fn recoverable(base: &Path) -> WorkspaceResult<Vec<PathBuf>> {
+    let mut worlds = Vec::new();
+    if !base.try_exists().map_err(io(base))? { return Ok(worlds); }
+    for entry in fs::read_dir(base).map_err(io(base))? {
+        let e = entry.map_err(io(base))?;
+        if !e.file_type().map_err(io(&e.path()))?.is_dir() { continue; }
+        let marker = e.path().join("omt-session");
+        let data = e.path().join("data");
+        if !marker.symlink_metadata().is_ok_and(|m| m.is_file())
+            || !data.symlink_metadata().is_ok_and(|m| m.is_dir()) { continue; }
+        let Ok(mut f) = File::options().read(true).write(true).open(&marker) else { continue };
+        let mut magic = [0; 14];
+        if fs2::FileExt::try_lock_exclusive(&f).is_ok()
+            && f.read_exact(&mut magic).is_ok() && &magic == b"omt-session-v1"
+            && let Some(root) = find_world_root(&data)
+        {
+            worlds.push(root);
+        }
+    }
+    worlds.sort();
+    Ok(worlds)
 }
 
 fn sibling(path: &Path, suffix: &str) -> PathBuf {
@@ -179,22 +247,51 @@ fn remove_any(path: &Path) -> WorkspaceResult<()> {
     match std::fs::symlink_metadata(path) {
         Ok(m) if m.is_dir() => std::fs::remove_dir_all(path).map_err(io(path)),
         Ok(_) => std::fs::remove_file(path).map_err(io(path)),
-        Err(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(io(path)(e)),
     }
 }
 
-/// Recursive copy (files + dirs; symlinks are copied as their targets'
-/// contents would be risky, so they are skipped — worlds never use them).
+fn reject_inside(src: &Path, dir: &Path) -> WorkspaceResult<()> {
+    if dir.canonicalize().map_err(io(dir))?.starts_with(src.canonicalize().map_err(io(src))?) {
+        return Err(WorkspaceError::RecursiveCopy(src.to_path_buf()));
+    }
+    Ok(())
+}
+
+/// Export a folder into a fresh destination. Refuses existing paths.
+pub fn export_folder(src: &Path, dst: &Path) -> WorkspaceResult<()> {
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).map_err(io(parent))?;
+    }
+    fs::create_dir(dst).map_err(io(dst))?;
+    let result = copy_dir(src, dst);
+    if result.is_err() { let _ = fs::remove_dir_all(dst); }
+    result
+}
+
+/// Recursive copy that refuses links, special files and recursive destinations.
 pub fn copy_dir(src: &Path, dst: &Path) -> WorkspaceResult<()> {
-    std::fs::create_dir_all(dst).map_err(io(dst))?;
+    fs::create_dir_all(dst).map_err(io(dst))?;
+    reject_inside(src, dst)?;
+    copy_contents(src, dst)
+}
+
+fn copy_contents(src: &Path, dst: &Path) -> WorkspaceResult<()> {
     for entry in std::fs::read_dir(src).map_err(io(src))? {
         let entry = entry.map_err(io(src))?;
         let ty = entry.file_type().map_err(io(&entry.path()))?;
         let to = dst.join(entry.file_name());
         if ty.is_dir() {
-            copy_dir(&entry.path(), &to)?;
+            fs::create_dir(&to).map_err(io(&to))?;
+            copy_contents(&entry.path(), &to)?;
         } else if ty.is_file() {
-            std::fs::copy(entry.path(), &to).map_err(io(&entry.path()))?;
+            if to.symlink_metadata().is_ok() {
+                return Err(io(&to)(std::io::ErrorKind::AlreadyExists.into()));
+            }
+            fs::copy(entry.path(), &to).map_err(io(&entry.path()))?;
+        } else {
+            return Err(WorkspaceError::SpecialFile(entry.path()));
         }
     }
     Ok(())
@@ -228,12 +325,22 @@ fn extract(archive: &Path, dir: &Path) -> WorkspaceResult<()> {
     let bad = |reason: String| WorkspaceError::Archive { path: archive.to_path_buf(), reason };
     let file = std::fs::File::open(archive).map_err(io(archive))?;
     let mut zip = zip::ZipArchive::new(file).map_err(|e| bad(e.to_string()))?;
+    // Count actual bytes as well as declared lengths. Never reserve a buffer
+    // based on a ZIP entry's advertised size.
+    let mut remaining = 256_u64 << 30;
+    if zip.len() > 1_000_000 { return Err(bad("too many entries".into())); }
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i).map_err(|e| bad(e.to_string()))?;
         // `enclosed_name` rejects absolute paths and `..` (zip-slip).
         let Some(rel) = entry.enclosed_name() else {
             return Err(bad(format!("unsafe entry path {:?}", entry.name())));
         };
+        if entry.is_symlink() || entry.name().contains([':', '\\'])
+            || rel.components().any(|c| !matches!(c, std::path::Component::Normal(_)))
+            || rel.components().count() > 128 || entry.size() > remaining
+        {
+            return Err(bad(format!("unsupported entry or extraction limit exceeded: {:?}", entry.name())));
+        }
         let out = dir.join(rel);
         if entry.is_dir() {
             std::fs::create_dir_all(&out).map_err(io(&out))?;
@@ -242,9 +349,11 @@ fn extract(archive: &Path, dir: &Path) -> WorkspaceResult<()> {
         if let Some(parent) = out.parent() {
             std::fs::create_dir_all(parent).map_err(io(parent))?;
         }
-        let mut buf = Vec::with_capacity(entry.size() as usize);
-        entry.read_to_end(&mut buf).map_err(io(&out))?;
-        std::fs::write(&out, &buf).map_err(io(&out))?;
+        let expected = entry.size();
+        let mut output = File::create_new(&out).map_err(io(&out))?;
+        let n = std::io::copy(&mut entry.by_ref().take(expected + 1), &mut output).map_err(io(&out))?;
+        if n != expected { return Err(bad(format!("incorrect size for {:?}", entry.name()))); }
+        remaining -= n;
     }
     Ok(())
 }
@@ -253,7 +362,9 @@ fn extract(archive: &Path, dir: &Path) -> WorkspaceResult<()> {
 /// `.mcworld` and Java world zips use when produced by OMT).
 pub fn write_archive(root: &Path, dest: &Path) -> WorkspaceResult<()> {
     let bad = |reason: String| WorkspaceError::Archive { path: dest.to_path_buf(), reason };
-    let file = std::fs::File::create(dest).map_err(io(dest))?;
+    let parent = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    reject_inside(root, parent)?;
+    let file = tempfile::NamedTempFile::new_in(parent).map_err(io(dest))?;
     let mut zip = zip::ZipWriter::new(file);
     let opts = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated)
@@ -261,12 +372,16 @@ pub fn write_archive(root: &Path, dest: &Path) -> WorkspaceResult<()> {
     let mut stack = vec![root.to_path_buf()];
     let mut files = Vec::new();
     while let Some(d) = stack.pop() {
-        for entry in std::fs::read_dir(&d).map_err(io(&d))?.flatten() {
+        for entry in std::fs::read_dir(&d).map_err(io(&d))? {
+            let entry = entry.map_err(io(&d))?;
+            let ty = entry.file_type().map_err(io(&entry.path()))?;
             let p = entry.path();
-            if p.is_dir() {
+            if ty.is_dir() {
                 stack.push(p);
-            } else if p.is_file() {
+            } else if ty.is_file() {
                 files.push(p);
+            } else {
+                return Err(WorkspaceError::SpecialFile(p));
             }
         }
     }
@@ -275,10 +390,12 @@ pub fn write_archive(root: &Path, dest: &Path) -> WorkspaceResult<()> {
         let rel = p.strip_prefix(root).unwrap_or(&p);
         let name = rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
         zip.start_file(name, opts).map_err(|e| bad(e.to_string()))?;
-        let data = std::fs::read(&p).map_err(io(&p))?;
-        zip.write_all(&data).map_err(io(dest))?;
+        let mut source = File::open(&p).map_err(io(&p))?;
+        std::io::copy(&mut source, &mut zip).map_err(io(&p))?;
     }
-    zip.finish().map_err(|e| bad(e.to_string()))?;
+    let file = zip.finish().map_err(|e| bad(e.to_string()))?;
+    file.as_file().sync_all().map_err(io(dest))?;
+    file.persist_noclobber(dest).map_err(|e| io(dest)(e.error))?;
     Ok(())
 }
 
@@ -354,5 +471,54 @@ mod tests {
         assert!(matches!(Workspace::open(&zip_path, &base), Err(WorkspaceError::NoWorld(_))));
         assert_eq!(std::fs::read_dir(&base).unwrap().count(), 0, "failed open leaves nothing");
         std::fs::remove_dir_all(&t).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    #[test]
+    fn only_interrupted_workspaces_are_recoverable() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("World");
+        let base = t.path().join("ws");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("level.dat"), b"source").unwrap();
+        let mut one = Workspace::open(&root, &base).unwrap();
+        one.enable_recovery().unwrap();
+        let mut two = Workspace::open(&root, &base).unwrap();
+        two.enable_recovery().unwrap();
+        assert_ne!(one.root(), two.root());
+        let path = one.root().to_owned();
+        assert!(recoverable(&base).unwrap().is_empty());
+        assert!(one.save_as(&path.join("inside.zip")).is_err());
+        assert!(Workspace::open(&root, &root).is_err());
+        one.preserve();
+        two.discard().unwrap();
+        assert_eq!(recoverable(&base).unwrap(), [path]);
+    }
+
+    #[test]
+    fn archive_save_preserves_siblings_and_refuses_clobber() {
+        let t = tempfile::tempdir().unwrap();
+        let base = t.path().join("ws");
+        let src = t.path().join("src");
+        let zip = t.path().join("world.zip");
+        fs::create_dir_all(src.join("World")).unwrap();
+        fs::write(src.join("World/level.dat"), b"before").unwrap();
+        fs::write(src.join("notes.txt"), b"keep").unwrap();
+        write_archive(&src, &zip).unwrap();
+        assert!(write_archive(&src, &zip).is_err());
+        let ws = Workspace::open(&zip, &base).unwrap();
+        fs::write(ws.root().join("level.dat"), b"after").unwrap();
+        ws.save().unwrap();
+        drop(ws);
+        let restored = Workspace::open(&zip, &base).unwrap();
+        assert!(restored.root().ends_with("World"));
+        assert_eq!(fs::read(restored.root().join("../notes.txt")).unwrap(), b"keep");
+        assert_eq!(fs::read(restored.root().join("level.dat")).unwrap(), b"after");
+        drop(restored);
+        assert_eq!(fs::read_dir(base).unwrap().count(), 0);
     }
 }

@@ -87,6 +87,15 @@ pub fn convert_java_chunks(
         .list_chunks(dim)
         .map_err(|e| ConvertError::Store(format!("listing Java chunks: {e}")))?;
 
+    Ok(convert_java_batch(java, dim, opts, &coords))
+}
+
+pub(crate) fn convert_java_batch(
+    java: &JavaWorld,
+    dim: u8,
+    opts: &ConvertOptions,
+    coords: &[(i32, i32)],
+) -> DimensionOutcome {
     let outcomes: Vec<(i32, i32, ChunkOutcome)> = coords
         .par_iter()
         .map(|&(x, z)| {
@@ -111,7 +120,7 @@ pub fn convert_java_chunks(
         }
     }
     result.converted.sort_unstable();
-    Ok(result)
+    result
 }
 
 /// Pipeline stages for one chunk. Parse errors are per-chunk failures, not
@@ -136,9 +145,19 @@ fn convert_one(
         Ok(p) => p,
         Err(e) => return ChunkOutcome::Failed { error: e.to_string() },
     };
-    parsed.entities = read_java_entities(java, dim, x, z);
+    if (parsed.x, parsed.z) != (x, z) {
+        return ChunkOutcome::Failed {
+            error: format!("NBT position ({},{}) disagrees with region slot", parsed.x, parsed.z),
+        };
+    }
+    let entities = read_java_entities(java, dim, x, z).map(|list| parsed.entities = list);
     match java_chunk_to_bedrock(&parsed, dim, &opts.rules, &opts.filter) {
-        Ok(ChunkConversion::Converted(writes)) => ChunkOutcome::Converted(Box::new(writes)),
+        Ok(ChunkConversion::Converted(mut writes)) => {
+            if let Err(error) = entities {
+                writes.report.dropped(format!("entities ({x},{z})"), error);
+            }
+            ChunkOutcome::Converted(Box::new(writes))
+        }
         Ok(ChunkConversion::SkippedProto { report }) => ChunkOutcome::SkippedProto { report },
         Err(e) => ChunkOutcome::Failed { error: e.to_string() },
     }
@@ -146,16 +165,22 @@ fn convert_one(
 
 /// Entities of one chunk from its Java entity region (empty when the
 /// region or chunk is absent — vanilla omits empty entity chunks).
-fn read_java_entities(java: &JavaWorld, dim: u8, x: i32, z: i32) -> Vec<omt_nbt::Tag> {
-    let Some(dir) = java.entity_dimension_dir(dim) else { return Vec::new() };
+fn read_java_entities(java: &JavaWorld, dim: u8, x: i32, z: i32) -> std::result::Result<Vec<Tag>, String> {
+    let Some(dir) = java.entity_dimension_dir(dim) else { return Ok(Vec::new()) };
     let path = dir.join(format!("r.{}.{}.mca", x.div_euclid(32), z.div_euclid(32)));
-    let Ok(bytes) = std::fs::read(&path) else { return Vec::new() };
-    let Ok(region) = omt_java::RegionFile::from_bytes(&path, &bytes) else { return Vec::new() };
-    region
-        .read_chunk(&bytes, x, z)
-        .ok()
-        .and_then(|n| n.tag.get("Entities").and_then(|t| t.as_list()).map(<[omt_nbt::Tag]>::to_vec))
-        .unwrap_or_default()
+    // The region may be many MiB. Read its header and just this chunk.
+    let region = match RegionFile::open(&path) {
+        Err(omt_java::region::RegionError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        other => other.map_err(|e| e.to_string())?,
+    };
+    if !region.contains(x, z) {
+        return Ok(Vec::new());
+    }
+    let mut nbt = region.read_chunk_from_file(x, z).map_err(|e| e.to_string())?;
+    match nbt.tag.get_mut("Entities") {
+        Some(Tag::List(l)) => Ok(std::mem::take(l)),
+        _ => Err("entity region chunk lacks an Entities list".into()),
+    }
 }
 
 /// Apply converted records to a writable Bedrock world: delete the chunk
@@ -168,13 +193,19 @@ pub fn apply_conversions(
     outcome: &mut DimensionOutcome,
 ) -> Result<usize> {
     let writes = std::mem::take(&mut outcome.writes);
-    let mut applied = 0usize;
     // Clear every target column in one database pass (not one per chunk).
     let columns: std::collections::HashSet<(i32, i32)> = writes.iter().map(|w| (w.x, w.z)).collect();
     bedrock
         .delete_columns(dim, &columns)
         .map_err(|e| ConvertError::Store(format!("clearing target columns: {e}")))?;
-    for w in &writes {
+    write_new_columns(bedrock, writes)
+}
+
+/// A fresh destination has no stale columns to remove. A delete scan per
+/// batch would rescan every previously written record.
+pub(crate) fn write_new_columns(bedrock: &BedrockWorld, writes: Vec<ChunkWrites>) -> Result<usize> {
+    let mut applied = 0;
+    for w in writes {
         bedrock
             .raw_put_many(&w.records)
             .map_err(|e| ConvertError::Store(format!("writing ({},{}): {e}", w.x, w.z)))?;
@@ -225,11 +256,8 @@ impl JavaDimensionOutcome {
 /// Convert every Bedrock chunk in `dim` (read → parse → remap → serialize)
 /// toward Java. No writes happen here; see [`apply_java_conversions`].
 ///
-/// Reads run **serially**: every `BedrockWorld` get goes through one
-/// LevelDB-mutex guard, so parallel readers only add convoy overhead
-/// (measured: parallel reads were several times slower than serial on the
-/// 1.26.52 fixture). The CPU-bound conversion stage parallelizes in
-/// bounded batches to keep peak memory flat.
+/// This dry-run API retains all converted payloads for the caller.
+/// Whole-world conversion calls the same worker per region instead.
 pub fn convert_bedrock_chunks(
     bedrock: &BedrockWorld,
     dim: u8,
@@ -238,31 +266,39 @@ pub fn convert_bedrock_chunks(
     let coords = bedrock
         .list_chunks(dim)
         .map_err(|e| ConvertError::Store(format!("listing Bedrock chunks: {e}")))?;
-    let data_version = omt_versions::registry().java_data_version;
+    Ok(convert_bedrock_batch(bedrock, dim, opts, &opts.rules.reverse(), &coords))
+}
 
-    // Reads stay serial (the LevelDB handle is a mutex and parallel
-    // readers convoy); decode + convert — the expensive part — runs on
-    // every core per batch.
+pub(crate) fn convert_bedrock_batch(
+    bedrock: &BedrockWorld,
+    dim: u8,
+    opts: &ConvertOptions,
+    reverse: &crate::rules::ReverseBlockRules,
+    coords: &[(i32, i32)],
+) -> JavaDimensionOutcome {
+    let data_version = omt_versions::registry().java_data_version;
     const READ_BATCH: usize = 256;
-    let reverse = opts.rules.reverse();
     let mut result = JavaDimensionOutcome {
         data_version,
         ..Default::default()
     };
     for batch in coords.chunks(READ_BATCH) {
-        let raw: Vec<(i32, i32, omt_world::WorldResult<omt_bedrock::ColumnRecords>)> =
-            batch.iter().map(|&(x, z)| (x, z, bedrock.column_records(dim, x, z))).collect();
-        let read: Vec<(i32, i32, BedrockOutcome)> = raw
-            .into_par_iter()
-            .map(|(x, z, records)| {
-                let decoded = records.and_then(|r| BedrockWorld::decode_column(dim, x, z, &r));
+        let read: Vec<(i32, i32, BedrockOutcome)> = batch
+            .par_iter()
+            .map(|&(x, z)| {
+                let records = bedrock.column_records(dim, x, z);
+                let mut overlays = crate::layers::Overlays::default();
+                let decoded = records.and_then(|r| BedrockWorld::decode_column_with_layers(
+                    dim, x, z, &r, |y, sub| overlays.capture(y, sub),
+                ));
                 let outcome = match decoded {
-                    Ok(Some(chunk)) => match crate::chunk_to_java::bedrock_chunk_to_java_with(
+                    Ok(Some(chunk)) => match crate::chunk_to_java::convert_with_layers(
                         &chunk,
                         &opts.rules,
-                        &reverse,
+                        reverse,
                         &opts.filter,
                         data_version,
+                        overlays,
                     ) {
                         Ok(BedrockConversion::Converted(writes)) => {
                             BedrockOutcome::Converted(Box::new(writes))
@@ -296,7 +332,7 @@ pub fn convert_bedrock_chunks(
         }
     }
     result.converted.sort_unstable();
-    Ok(result)
+    result
 }
 
 /// Apply converted chunks to a Java world folder: scaffold a minimal
@@ -341,17 +377,10 @@ pub fn apply_java_conversions(
             rz,
             &converted_keys,
             &mut writer,
-            outcome,
         )?;
         for w in chunks {
             writer.put(w.x, w.z, w.chunk_nbt.clone(), timestamp);
         }
-        let dir = omt_java::store::writer_dimension_dir(java_root, dim, "region");
-        std::fs::create_dir_all(&dir)
-            .map_err(|e| ConvertError::Store(format!("creating {}: {e}", dir.display())))?;
-        writer.finish_image().write_to(&dir, rx, rz)
-            .map_err(|e| ConvertError::Store(format!("writing region r.{rx}.{rz}: {e}")))?;
-
         // Entity region: one root per converted chunk (findings Task C
         // shape; carried opaquely from `read_chunk_full`'s digp walk).
         let mut entities_writer = RegionWriter::new();
@@ -361,7 +390,6 @@ pub fn apply_java_conversions(
             rz,
             &converted_keys,
             &mut entities_writer,
-            outcome,
         )?;
         for w in chunks {
             let root = entity_region_root(w.x, w.z, outcome.data_version as i32, w.entities.clone());
@@ -369,6 +397,13 @@ pub fn apply_java_conversions(
                 .map_err(|e| ConvertError::Store(format!("entity root NBT: {e}")))?;
             entities_writer.put(w.x, w.z, raw, timestamp);
         }
+        // Read and validate both existing region files before changing either.
+        let dir = omt_java::store::writer_dimension_dir(java_root, dim, "region");
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| ConvertError::Store(format!("creating {}: {e}", dir.display())))?;
+        writer.finish_image().write_to(&dir, rx, rz)
+            .map_err(|e| ConvertError::Store(format!("writing region r.{rx}.{rz}: {e}")))?;
+
         let edir = omt_java::store::writer_dimension_dir(java_root, dim, "entities");
         std::fs::create_dir_all(&edir)
             .map_err(|e| ConvertError::Store(format!("creating {}: {e}", edir.display())))?;
@@ -379,32 +414,23 @@ pub fn apply_java_conversions(
 }
 
 /// Carry every existing chunk of an on-disk region file (skipping chunks
-/// the conversion replaces) into `writer`. An unreadable existing file is
-/// reported and replaced — never silently.
+/// the conversion replaces) into `writer`. An unreadable file aborts
+/// the merge so existing data stays on disk.
 fn merge_existing(
     path: &Path,
     rx: i32,
     rz: i32,
     converted: &std::collections::BTreeSet<(i32, i32)>,
     writer: &mut RegionWriter,
-    outcome: &mut JavaDimensionOutcome,
 ) -> Result<()> {
-    let Ok(bytes) = std::fs::read(path) else {
-        return Ok(()); // no existing region
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(ConvertError::Store(format!("reading {}: {e}", path.display()))),
     };
-    let region = match RegionFile::from_bytes(path, &bytes) {
-        Ok(r) => r,
-        Err(e) => {
-            let mut r = ConversionReport::new();
-            r.record(
-                crate::loss::LossKind::FieldDropped,
-                format!("existing {}", path.display()),
-                format!("unreadable, replaced: {e}"),
-            );
-            outcome.reports.push(r);
-            return Ok(());
-        }
-    };
+    let invalid = |e| ConvertError::Store(format!("refusing to replace {}: {e}", path.display()));
+    let region = RegionFile::from_bytes(path, &bytes).map_err(invalid)?;
+    region.validate_for_rewrite(&bytes).map_err(invalid)?;
     for (x, z) in region.chunk_coords(rx, rz) {
         if converted.contains(&(x, z)) {
             continue;

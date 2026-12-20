@@ -14,6 +14,7 @@ use omt_nbt::{NbtDocument, NbtFormat, Tag};
 use omt_plugin_abi::{Container, EntityInfo, HostRequest, HostResponse, Item, NamedTag, Rect, WorldInfo};
 use omt_world::{Edition, WorldNode};
 
+use crate::scan::{self, MAX_RESULTS};
 use crate::runtime::{Effects, Shared, WorldEntry, WorldHandle, WorldOpener};
 
 /// Everything a run of host calls shares with the app.
@@ -97,30 +98,6 @@ fn read_doc(bytes: &[u8], name: &str) -> Option<Tag> {
     NbtDocument::from_bytes(std::path::Path::new(name), bytes).ok().map(|d| d.root().clone())
 }
 
-fn rect_chunks(h: &WorldHandle, r: Rect, shared: &Shared) -> Result<Vec<omt_world::Chunk>, HostResponse> {
-    let (cx0, cz0, cx1, cz1) = (r.x0.min(r.x1).div_euclid(16), r.z0.min(r.z1).div_euclid(16), r.x0.max(r.x1).div_euclid(16), r.z0.max(r.z1).div_euclid(16));
-    let area = i64::from(cx1 - cx0 + 1) * i64::from(cz1 - cz0 + 1);
-    let coords: Vec<(i32, i32)> = if area > 4096 {
-        h.store.iter_chunks(r.dim).map_err(|e| err(e.to_string()))?.filter(|&(x, z)| x >= cx0 && x <= cx1 && z >= cz0 && z <= cz1).collect()
-    } else {
-        (cz0..=cz1).flat_map(|z| (cx0..=cx1).map(move |x| (x, z))).collect()
-    };
-    let mut out = Vec::new();
-    for (i, &(x, z)) in coords.iter().enumerate() {
-        if shared.cancelled() {
-            return Err(err("cancelled"));
-        }
-        if i % 16 == 0 {
-            shared.set_progress(Some((format!("scanning chunk {} / {}", i + 1, coords.len()), i as f32 / coords.len().max(1) as f32)));
-        }
-        if let Some(c) = h.store.read_chunk(r.dim, x, z).map_err(|e| err(e.to_string()))? {
-            out.push(c);
-        }
-    }
-    shared.set_progress(None);
-    Ok(out)
-}
-
 fn in_rect((x, _, z): (i32, i32, i32), r: Rect) -> bool {
     x >= r.x0.min(r.x1) && x <= r.x0.max(r.x1) && z >= r.z0.min(r.z1) && z <= r.z0.max(r.z1)
 }
@@ -145,8 +122,6 @@ fn storage_file(ctx: &HostCtx) -> PathBuf {
 fn storage_load(p: &std::path::Path) -> serde_json::Map<String, serde_json::Value> {
     std::fs::read(p).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
-
-const MAX_RESULTS: usize = 20_000;
 
 /// Run one host request against `ctx`.
 pub fn execute(req: &HostRequest, ctx: &mut HostCtx) -> HostResponse {
@@ -206,6 +181,13 @@ pub fn execute(req: &HostRequest, ctx: &mut HostCtx) -> HostResponse {
         HostRequest::Block { dim, x, y, z } => block(ctx, *dim, *x, *y, *z),
         HostRequest::Biome { dim, x, y, z } => biome(ctx, *dim, *x, *y, *z),
         HostRequest::Height { dim, x, z } => height(ctx, *dim, *x, *z),
+        HostRequest::BlockCounts { dim, a, b } => match world(ctx) {
+            Ok(h) => match scan::block_counts(h, &ctx.shared, *dim, *a, *b) {
+                Ok(value) => HostResponse::BlockCounts { value },
+                Err(e) => err(e),
+            },
+            Err(e) => e,
+        },
         HostRequest::Players => players(ctx),
         HostRequest::Level => match world(ctx) {
             Ok(h) => HostResponse::Text { value: h.store.read_raw(&WorldNode::LevelDat).ok().and_then(|b| read_doc(&b, "level.dat")).as_ref().map(snbt) },
@@ -266,23 +248,22 @@ fn containers(ctx: &mut HostCtx, rect: Rect) -> HostResponse {
         Ok(h) => h.clone(),
         Err(e) => return e,
     };
-    let chunks = match rect_chunks(&h, rect, &ctx.shared) {
-        Ok(c) => c,
-        Err(e) => return e,
-    };
     let mut out = Vec::new();
-    for c in chunks {
+    let scanned = scan::visit(&h, &ctx.shared, rect, "containers", err, |c| {
         for b in &c.block_entities {
             let Some(p) = be_pos(b) else { continue };
             let kind = crate::items::container_kind(&be_id(b));
             let Some((rows, cols)) = crate::items::layout(&kind) else { continue };
-            if !in_rect(p, rect) || out.len() >= MAX_RESULTS {
+            if !in_rect(p, rect) {
                 continue;
             }
             let items = get(b, "Items").map(crate::items::items).unwrap_or_default().iter().map(wire_item).collect();
             out.push(Container { x: p.0, y: p.1, z: p.2, kind, rows, cols, items, snbt: snbt(b) });
+            if out.len() >= MAX_RESULTS { return Ok(false) }
         }
-    }
+        Ok(true)
+    });
+    if let Err(e) = scanned { return e }
     HostResponse::Containers { value: out }
 }
 
@@ -291,24 +272,23 @@ fn block_entities(ctx: &mut HostCtx, rect: Rect, filter: Option<&str>) -> HostRe
         Ok(h) => h.clone(),
         Err(e) => return e,
     };
-    let chunks = match rect_chunks(&h, rect, &ctx.shared) {
-        Ok(c) => c,
-        Err(e) => return e,
-    };
     let mut out = Vec::new();
-    for c in chunks {
+    let scanned = scan::visit(&h, &ctx.shared, rect, "block entities", err, |c| {
         for b in &c.block_entities {
             let Some(p) = be_pos(b) else { continue };
-            if !in_rect(p, rect) || out.len() >= MAX_RESULTS {
+            if !in_rect(p, rect) {
                 continue;
             }
             let id = be_id(b);
             let kind = crate::items::container_kind(&id);
             if filter.is_none_or(|f| kind.contains(f)) {
                 out.push(omt_plugin_abi::BlockEntity { x: p.0, y: p.1, z: p.2, id, kind, snbt: snbt(b) });
+                if out.len() >= MAX_RESULTS { return Ok(false) }
             }
         }
-    }
+        Ok(true)
+    });
+    if let Err(e) = scanned { return e }
     HostResponse::BlockEntities { value: out }
 }
 
@@ -322,7 +302,7 @@ fn block(ctx: &HostCtx, dim: u8, x: i32, y: i32, z: i32) -> HostResponse {
         Ok(None) => return HostResponse::Block { name: None, properties: Vec::new() },
         Err(e) => return err(e.to_string()),
     };
-    match c.block_at(x.rem_euclid(16) as usize, y, z.rem_euclid(16) as usize) {
+    match scan::block_at(&c, x, y, z) {
         Some(b) => HostResponse::Block { name: Some(b.name.clone()), properties: b.properties.clone() },
         None => HostResponse::Block { name: None, properties: Vec::new() },
     }
@@ -394,9 +374,8 @@ fn set_block_entity(ctx: &mut HostCtx, dim: u8, x: i32, y: i32, z: i32, s: &str)
 }
 
 fn fill(ctx: &mut HostCtx, dim: u8, a: [i32; 3], b: [i32; 3], block: &str, replace: Option<&str>) -> HostResponse {
-    let vol = (u64::from(a[0].abs_diff(b[0])) + 1) * (u64::from(a[1].abs_diff(b[1])) + 1) * (u64::from(a[2].abs_diff(b[2])) + 1);
-    if vol > 4_000_000 {
-        return err(format!("fill: {vol} blocks is over the 4 000 000 limit — split the box"));
+    if let Err(e) = scan::check_fill(a, b) {
+        return err(e);
     }
     let h = match world(ctx) {
         Ok(h) => h.clone(),
@@ -419,12 +398,8 @@ fn entities(ctx: &mut HostCtx, rect: Rect, filter: Option<&str>) -> HostResponse
         Ok(h) => h.clone(),
         Err(e) => return e,
     };
-    let chunks = match rect_chunks(&h, rect, &ctx.shared) {
-        Ok(c) => c,
-        Err(e) => return e,
-    };
     let mut out: Vec<EntityInfo> = Vec::new();
-    for c in chunks {
+    let scanned = scan::visit(&h, &ctx.shared, rect, "entities", err, |c| {
         for e in &c.entities {
             let id = match get(e, "id").or_else(|| get(e, "identifier")) {
                 Some(Tag::String(s)) => s.clone(),
@@ -433,21 +408,16 @@ fn entities(ctx: &mut HostCtx, rect: Rect, filter: Option<&str>) -> HostResponse
             if filter.is_some_and(|f| !id.contains(f)) {
                 continue;
             }
-            let pos: Vec<f64> = match get(e, "Pos") {
-                Some(Tag::List(l)) => l.iter().filter_map(|v| match v {
-                    Tag::Double(d) => Some(*d),
-                    Tag::Float(f) => Some(f64::from(*f)),
-                    _ => None,
-                }).collect(),
-                _ => Vec::new(),
-            };
-            let [x, y, z] = pos[..] else { continue };
-            if !in_rect((x.floor() as i32, 0, z.floor() as i32), rect) || out.len() >= MAX_RESULTS {
+            let Some([x, y, z]) = scan::entity_position(e) else { continue };
+            if !in_rect((x.floor() as i32, 0, z.floor() as i32), rect) {
                 continue;
             }
             out.push(EntityInfo { id, x, y, z, snbt: snbt(e) });
+            if out.len() >= MAX_RESULTS { return Ok(false) }
         }
-    }
+        Ok(true)
+    });
+    if let Err(e) = scanned { return e }
     HostResponse::Entities { value: out }
 }
 
@@ -461,7 +431,7 @@ fn biome(ctx: &HostCtx, dim: u8, x: i32, y: i32, z: i32) -> HostResponse {
         Ok(None) => return HostResponse::Text { value: None },
         Err(e) => return err(e.to_string()),
     };
-    let name = omt_render::biome_at(&c, omt_render::Palette::embedded(), x.rem_euclid(16) as usize, y, z.rem_euclid(16) as usize).map(str::to_string);
+    let name = scan::biome_at(&c, x, y, z);
     HostResponse::Text { value: name }
 }
 
@@ -475,13 +445,7 @@ fn height(ctx: &HostCtx, dim: u8, x: i32, z: i32) -> HostResponse {
         Ok(None) => return HostResponse::Int { value: None },
         Err(e) => return err(e.to_string()),
     };
-    let (lo, hi) = match dim {
-        1 => (0, 127),
-        2 => (0, 255),
-        _ => (-64, 319),
-    };
-    let (lx, lz) = (x.rem_euclid(16) as usize, z.rem_euclid(16) as usize);
-    let top = (lo..=hi).rev().find(|&y| c.block_at(lx, y, lz).is_some_and(|b| b.name != "minecraft:air" && !b.name.ends_with(":cave_air") && !b.name.ends_with(":void_air")));
+    let top = scan::height(&c, x, z);
     HostResponse::Int { value: top.map(i64::from) }
 }
 
@@ -497,7 +461,7 @@ fn nbt_write(path: &str, s: &str, format: &str) -> HostResponse {
         Ok(t) => t,
         Err(e) => return err(format!("SNBT: {e}")),
     };
-    let doc = NbtDocument { path: PathBuf::from(path), format, nbt: omt_nbt::Nbt { name: String::new(), tag: t }, bedrock_storage_version: 10, list_hints: Default::default() };
+    let doc = NbtDocument { path: PathBuf::from(path), format, nbt: omt_nbt::Nbt { name: String::new(), tag: t }, bedrock_storage_version: 10, padding: Vec::new(), list_hints: Default::default() };
     match doc.save() {
         Ok(_) => HostResponse::Bool { value: true },
         Err(e) => err(e.to_string()),

@@ -14,6 +14,9 @@ pub enum Container {
     Zlib,
 }
 
+/// Default limit on an NBT document's file size and decoded payload.
+pub const DOCUMENT_LIMIT: usize = 256 * 1024 * 1024;
+
 /// Compression-scheme byte used inside Anvil region entries.
 pub const REGION_SCHEME_GZIP: u8 = 1;
 pub const REGION_SCHEME_ZLIB: u8 = 2;
@@ -38,23 +41,27 @@ impl Container {
     /// Decompress `buf` according to its detected container, returning the
     /// payload and the container that was used.
     pub fn decode(buf: &[u8]) -> Result<(Vec<u8>, Self)> {
-        match Self::detect(buf) {
-            Self::Raw => Ok((buf.to_vec(), Self::Raw)),
-            Self::Gzip => {
-                let mut out = Vec::new();
-                flate2::read::MultiGzDecoder::new(buf)
-                    .read_to_end(&mut out)
-                    .map_err(|e| Error::Container(format!("gzip: {e}")))?;
-                Ok((out, Self::Gzip))
-            }
-            Self::Zlib => {
-                let mut out = Vec::new();
-                flate2::read::ZlibDecoder::new(buf)
-                    .read_to_end(&mut out)
-                    .map_err(|e| Error::Container(format!("zlib: {e}")))?;
-                Ok((out, Self::Zlib))
-            }
+        Self::decode_limited(buf, DOCUMENT_LIMIT)
+    }
+
+    /// Stop decompressing once the caller's byte budget is exhausted.
+    pub fn decode_limited(buf: &[u8], limit: usize) -> Result<(Vec<u8>, Self)> {
+        let kind = Self::detect(buf);
+        let too_large = || Error::Container(format!("{kind:?} payload exceeds {limit} bytes"));
+        let reader: Box<dyn Read + '_> = match kind {
+            Self::Raw if buf.len() > limit => return Err(too_large()),
+            Self::Raw => return Ok((buf.to_vec(), kind)),
+            Self::Gzip => Box::new(flate2::read::MultiGzDecoder::new(buf)),
+            Self::Zlib => Box::new(flate2::read::ZlibDecoder::new(buf)),
+        };
+        let mut out = Vec::new();
+        reader.take((limit as u64).saturating_add(1))
+            .read_to_end(&mut out)
+            .map_err(|e| Error::Container(format!("{kind:?}: {e}")))?;
+        if out.len() > limit {
+            return Err(too_large());
         }
+        Ok((out, kind))
     }
 
     pub fn encode(&self, data: &[u8]) -> Vec<u8> {

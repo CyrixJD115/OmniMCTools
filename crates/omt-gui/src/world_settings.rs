@@ -50,6 +50,18 @@ pub struct WorldSettings {
     pub status: String,
 }
 
+/// Replace one workspace file without reusing a predictable temporary
+/// name that could already be part of the world.
+pub(crate) fn write_workspace_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let dir = path.parent().ok_or("missing workspace directory")?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+    tmp.write_all(bytes).map_err(|e| e.to_string())?;
+    tmp.as_file().sync_all().map_err(|e| e.to_string())?;
+    tmp.persist(path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 fn tag_text(t: &Tag) -> String {
     match t {
         Tag::Byte(v) => v.to_string(),
@@ -195,6 +207,26 @@ impl WorldSettings {
         }
     }
 
+    /// The raw NBT editor also has access to these files.
+    pub(crate) fn changes(&self, path: &Path) -> bool {
+        self.fields.iter().any(|f| f.draft != f.original && self.files[f.file].0 == path)
+    }
+
+    /// Refresh a file just saved in the raw editor without disturbing
+    /// pending form values from the other files.
+    pub(crate) fn replace_file(&mut self, path: &Path, doc: &NbtDocument) {
+        if let Some((_, current)) = self.files.iter_mut().find(|(p, _)| p == path) {
+            current.clone_from(doc);
+            let old = std::mem::take(&mut self.fields);
+            self.build_fields();
+            for field in old.into_iter().filter(|f| f.draft != f.original) {
+                if let Some(new) = self.fields.iter_mut().find(|f| f.file == field.file && f.path == field.path) {
+                    new.draft = field.draft;
+                }
+            }
+        }
+    }
+
     pub fn dirty(&self) -> bool {
         self.fields.iter().any(|f| f.draft != f.original)
     }
@@ -219,47 +251,50 @@ impl WorldSettings {
     }
 
     fn apply(&mut self) -> bool {
-        let mut touched = std::collections::BTreeSet::new();
-        for f in &self.fields {
-            if f.draft == f.original {
-                continue;
-            }
-            let Ok(tp) = f.path.parse::<TagPath>() else { continue };
-            let Some(doc) = self.files.get_mut(f.file).map(|(_, d)| d) else { continue };
-            let Some(slot) = tp.resolve_mut(doc.root_mut()) else { continue };
+        // Prepare on copies so a later validation error cannot leak an
+        // earlier edit into a future Apply after the user clicks Revert.
+        let mut changes = std::collections::BTreeMap::new();
+        for f in self.fields.iter().filter(|f| f.draft != f.original) {
+            let doc = changes.entry(f.file).or_insert_with(|| self.files[f.file].1.clone());
+            let Some(slot) = f.path.parse::<TagPath>().ok().and_then(|p| p.resolve_mut(doc.root_mut())) else {
+                self.status = format!("Cannot find {} in this world.", f.label);
+                return false;
+            };
             match parse_like(slot, &f.draft) {
-                Ok(v) => {
-                    *slot = v;
-                    touched.insert(f.file);
+                Ok(Tag::IntArray(v)) if f.kind == Kind::IntTriple && v.len() != 3 => {
+                    self.status = "Enter all three spawn coordinates, X Y Z.".into();
+                    return false;
                 }
+                Ok(v) => *slot = v,
                 Err(e) => {
                     self.status = format!("{}: {e}", f.label);
                     return false;
                 }
             }
         }
-        for i in &touched {
-            let (path, doc) = &self.files[*i];
-            let res = doc.to_bytes().map_err(|e| e.to_string()).and_then(|bytes| {
-                let tmp = path.with_extension("dat.omt_tmp");
-                std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
-                std::fs::rename(&tmp, path).map_err(|e| e.to_string())
-            });
+        let mut written = 0;
+        for (i, doc) in changes {
+            let (path, current) = &mut self.files[i];
+            let res = doc.to_bytes().map_err(|e| e.to_string()).and_then(|bytes| write_workspace_file(path, &bytes));
             if let Err(e) = res {
-                self.status = format!("write failed: {e}");
-                return false;
+                self.status = format!("Write failed after {written} files. {e}");
+                return written > 0;
+            }
+            *current = doc;
+            written += 1;
+            if self.bedrock
+                && let Some(name) = self.fields.iter().find(|f| f.path == "LevelName" && f.draft != f.original)
+                && let Err(e) = write_workspace_file(&self.root.join("levelname.txt"), name.draft.as_bytes())
+            {
+                self.status = format!("Could not save levelname.txt. {e}");
+                return true;
+            }
+            for f in self.fields.iter_mut().filter(|f| f.file == i) {
+                f.original.clone_from(&f.draft);
             }
         }
-        if self.bedrock
-            && let Some(name) = self.fields.iter().find(|f| f.path == "LevelName" && f.draft != f.original)
-        {
-            let _ = std::fs::write(self.root.join("levelname.txt"), &name.draft);
-        }
-        for f in &mut self.fields {
-            f.original = f.draft.clone();
-        }
-        self.status = format!("applied to {} file(s) in the workspace — Save the world to keep it", touched.len());
-        !touched.is_empty()
+        self.status = format!("Applied changes to {written} files in the workspace. Save the world to keep them.");
+        written > 0
     }
 
     pub fn view(&self) -> Element<'_, WsMsg> {

@@ -93,10 +93,16 @@ fn build_java_world(dir: &Path) {
     let mut writer = RegionWriter::new();
     writer.put(0, 0, chunk_nbt(0, 0, 0, "minecraft:stone", "minecraft:full"), 1);
     writer.put(1, 0, chunk_nbt(1, 0, 0, "minecraft:dirt", "minecraft:full"), 2);
+    std::fs::write(dir.join("region/r.0.0.mca"), writer.finish()).unwrap();
+    // Negative coordinates live in adjacent regions. Packing their local
+    // slots into r.0.0 would incorrectly put chunk (-1,-1) at (31,31).
+    let mut writer = RegionWriter::new();
     writer.put(-1, -1, chunk_nbt(-1, -1, -4, "minecraft:deepslate", "minecraft:full"), 3);
+    std::fs::write(dir.join("region/r.-1.-1.mca"), writer.finish()).unwrap();
+    let mut writer = RegionWriter::new();
     // Proto chunk: must be skipped by the default filter (UMT parity).
     writer.put(-2, 0, chunk_nbt(-2, 0, 0, "minecraft:stone", "minecraft:empty"), 4);
-    std::fs::write(dir.join("region/r.0.0.mca"), writer.finish()).unwrap();
+    std::fs::write(dir.join("region/r.-1.0.mca"), writer.finish()).unwrap();
 }
 
 #[test]
@@ -136,7 +142,7 @@ fn converts_synthetic_java_world_into_fixture_copy() {
     let java = omt_java::JavaWorld::open(&java_dir).unwrap();
     let opts = omt_convert::ConvertOptions::default();
     let mut outcome = omt_convert::convert_java_chunks(&java, 0, &opts).unwrap();
-    assert_eq!(outcome.converted.len(), 3, "three full chunks convert: {outcome:?}");
+    assert_eq!(outcome.converted.len(), 3, "failed chunks: {:?}", outcome.failed);
     assert_eq!(outcome.skipped_proto, 1, "the empty-status chunk is skipped");
     assert!(outcome.failed.is_empty(), "no failures: {:?}", outcome.failed);
 
@@ -167,7 +173,7 @@ fn converts_synthetic_java_world_into_fixture_copy() {
     assert_eq!(chunk.block_entities.len(), 1);
     assert_eq!(
         chunk.block_entities[0].get("id").and_then(Tag::as_str),
-        Some("minecraft:chest")
+        Some("Chest")
     );
 
     // Deepslate column at slot −4 (world Y −64..−49).

@@ -4,6 +4,7 @@
 //! sessions. Coordinates are block coordinates unless named `cx`/`cz`.
 
 use std::cell::RefCell;
+use std::sync::Arc;
 
 use mlua::{AnyUserData, Lua, Table, UserData, UserDataFields, UserDataMethods, Value};
 use omt_nbt::Tag;
@@ -11,13 +12,11 @@ use omt_world::{Chunk, Edition, WorldNode};
 
 use crate::api::item_table;
 use crate::items;
-use crate::runtime::{Rt, WorldHandle};
-
-/// Most block entities / entities one query returns.
-const MAX_RESULTS: usize = 20_000;
+use crate::runtime::{Rt, Shared, WorldHandle};
+use crate::scan::{self, MAX_RESULTS};
 
 /// The last chunk read: `((dim, cx, cz), chunk)`.
-type ChunkCache = Option<((u8, i32, i32), Option<Chunk>)>;
+type ChunkCache = Option<((u8, i32, i32), Option<Arc<Chunk>>)>;
 
 pub struct LuaWorld {
     pub h: WorldHandle,
@@ -30,42 +29,34 @@ impl LuaWorld {
         Self { h, cache: RefCell::new(None) }
     }
 
-    fn chunk(&self, dim: u8, cx: i32, cz: i32) -> mlua::Result<Option<Chunk>> {
+    fn chunk(&self, dim: u8, cx: i32, cz: i32) -> mlua::Result<Option<Arc<Chunk>>> {
         if let Some((k, c)) = self.cache.borrow().as_ref()
             && *k == (dim, cx, cz)
         {
             return Ok(c.clone());
         }
-        let c = self.h.store.read_chunk(dim, cx, cz).map_err(mlua::Error::external)?;
+        let c = self.h.store.read_chunk(dim, cx, cz).map_err(mlua::Error::external)?.map(Arc::new);
         *self.cache.borrow_mut() = Some(((dim, cx, cz), c.clone()));
         Ok(c)
     }
 
-    /// Present chunks overlapping a block rectangle (progress + cancel).
-    fn chunks_in(&self, lua: &Lua, dim: u8, (x0, z0, x1, z1): (i32, i32, i32, i32), what: &str) -> mlua::Result<Vec<Chunk>> {
-        let (cx0, cz0, cx1, cz1) = (x0.min(x1).div_euclid(16), z0.min(z1).div_euclid(16), x0.max(x1).div_euclid(16), z0.max(z1).div_euclid(16));
-        let area = (cx1 - cx0 + 1) as i64 * (cz1 - cz0 + 1) as i64;
-        // Huge rectangles: only visit chunks that exist.
-        let coords: Vec<(i32, i32)> = if area > 4096 {
-            let it = self.h.store.iter_chunks(dim).map_err(mlua::Error::external)?;
-            it.filter(|&(x, z)| x >= cx0 && x <= cx1 && z >= cz0 && z <= cz1).collect()
-        } else {
-            (cz0..=cz1).flat_map(|z| (cx0..=cx1).map(move |x| (x, z))).collect()
-        };
-        let rt = lua.app_data_ref::<Rt>().ok_or_else(|| mlua::Error::runtime("no runtime"))?;
-        let mut out = Vec::new();
-        for (i, &(x, z)) in coords.iter().enumerate() {
-            rt.check()?;
-            if i % 16 == 0 {
-                rt.shared.set_progress(Some((format!("{what}: chunk {} / {}", i + 1, coords.len()), i as f32 / coords.len().max(1) as f32)));
-            }
-            if let Some(c) = self.h.store.read_chunk(dim, x, z).map_err(mlua::Error::external)? {
-                out.push(c);
-            }
-        }
-        rt.shared.set_progress(None);
-        Ok(out)
+    fn visit(
+        &self,
+        lua: &Lua,
+        dim: u8,
+        (x0, z0, x1, z1): (i32, i32, i32, i32),
+        what: &str,
+        visitor: impl FnMut(&Chunk) -> mlua::Result<bool>,
+    ) -> mlua::Result<()> {
+        let rect = omt_plugin_abi::Rect { dim, x0, z0, x1, z1 };
+        scan::visit(&self.h, shared(lua)?.as_ref(), rect, what, mlua::Error::runtime, visitor)
     }
+}
+
+// Release the app-data borrow before invoking a Lua filter. Filters may
+// themselves call APIs such as omt.notify that borrow the runtime mutably.
+fn shared(lua: &Lua) -> mlua::Result<Arc<Shared>> {
+    lua.app_data_ref::<Rt>().map(|rt| rt.shared.clone()).ok_or_else(|| mlua::Error::runtime("no runtime"))
 }
 
 fn get<'a>(t: &'a Tag, key: &str) -> Option<&'a Tag> {
@@ -204,7 +195,7 @@ impl UserData for LuaWorld {
         // Block at (x, y, z): name, { property = value }.
         m.add_method("block", |lua, w, (dim, x, y, z): (u8, i32, i32, i32)| {
             let Some(c) = w.chunk(dim, x.div_euclid(16), z.div_euclid(16))? else { return Ok((Value::Nil, Value::Nil)) };
-            let Some(b) = c.block_at(x.rem_euclid(16) as usize, y, z.rem_euclid(16) as usize) else { return Ok((Value::Nil, Value::Nil)) };
+            let Some(b) = scan::block_at(&c, x, y, z) else { return Ok((Value::Nil, Value::Nil)) };
             let props = lua.create_table()?;
             for (k, v) in &b.properties {
                 props.set(k.as_str(), v.as_str())?;
@@ -214,25 +205,27 @@ impl UserData for LuaWorld {
         // Biome name at (x, y, z).
         m.add_method("biome", |_, w, (dim, x, y, z): (u8, i32, i32, i32)| {
             let Some(c) = w.chunk(dim, x.div_euclid(16), z.div_euclid(16))? else { return Ok(None) };
-            Ok(omt_render::biome_at(&c, omt_render::Palette::embedded(), x.rem_euclid(16) as usize, y, z.rem_euclid(16) as usize).map(str::to_string))
+            Ok(scan::biome_at(&c, x, y, z))
         });
         // Highest non-air block Y in a column (surface).
         m.add_method("height", |_, w, (dim, x, z): (u8, i32, i32)| {
             let Some(c) = w.chunk(dim, x.div_euclid(16), z.div_euclid(16))? else { return Ok(None) };
-            let (lo, hi) = match dim { 1 => (0, 127), 2 => (0, 255), _ => (-64, 319) };
-            let (lx, lz) = (x.rem_euclid(16) as usize, z.rem_euclid(16) as usize);
-            Ok((lo..=hi).rev().find(|&y| c.block_at(lx, y, lz).is_some_and(|b| b.name != "minecraft:air" && !b.name.ends_with(":cave_air") && !b.name.ends_with(":void_air"))))
+            Ok(scan::height(&c, x, z))
+        });
+        m.add_method("block_counts", |lua, w, (dim, x0, y0, z0, x1, y1, z1): (u8, i32, i32, i32, i32, i32, i32)| {
+            let counts = scan::block_counts(&w.h, shared(lua)?.as_ref(), dim, [x0, y0, z0], [x1, y1, z1])
+                .map_err(mlua::Error::runtime)?;
+            lua.create_table_from(counts)
         });
         // Block entities in a block rectangle; `filter` = kind substring
         // (`"chest"`, `"sign"`) or function(be) → bool.
         m.add_method("block_entities", |lua, w, (dim, x0, z0, x1, z1, filter): (u8, i32, i32, i32, i32, Value)| {
             let rect = (x0, z0, x1, z1);
             let out = lua.create_table()?;
-            let mut n = 0usize;
-            for c in w.chunks_in(lua, dim, rect, "block entities")? {
+            w.visit(lua, dim, rect, "block entities", |c| {
                 for b in &c.block_entities {
                     let Some(p) = be_pos(b) else { continue };
-                    if !in_rect(p, rect) || n >= MAX_RESULTS {
+                    if !in_rect(p, rect) {
                         continue;
                     }
                     let kind = items::container_kind(&be_id(b));
@@ -243,10 +236,11 @@ impl UserData for LuaWorld {
                     };
                     if keep {
                         out.push(be_table(lua, b)?)?;
-                        n += 1;
+                        if out.raw_len() >= MAX_RESULTS { return Ok(false) }
                     }
                 }
-            }
+                Ok(true)
+            })?;
             Ok(out)
         });
         // Containers (chests, barrels, shulkers, hoppers…) with their items
@@ -254,12 +248,12 @@ impl UserData for LuaWorld {
         m.add_method("containers", |lua, w, (dim, x0, z0, x1, z1): (u8, i32, i32, i32, i32)| {
             let rect = (x0, z0, x1, z1);
             let out = lua.create_table()?;
-            for c in w.chunks_in(lua, dim, rect, "containers")? {
+            w.visit(lua, dim, rect, "containers", |c| {
                 for b in &c.block_entities {
                     let Some(p) = be_pos(b) else { continue };
                     let kind = items::container_kind(&be_id(b));
                     let Some((rows, cols)) = items::layout(&kind) else { continue };
-                    if !in_rect(p, rect) || out.raw_len() >= MAX_RESULTS {
+                    if !in_rect(p, rect) {
                         continue;
                     }
                     let t = be_table(lua, b)?;
@@ -271,25 +265,19 @@ impl UserData for LuaWorld {
                     }
                     t.set("items", list)?;
                     out.push(t)?;
+                    if out.raw_len() >= MAX_RESULTS { return Ok(false) }
                 }
-            }
+                Ok(true)
+            })?;
             Ok(out)
         });
         // Entities in a block rectangle: { {id, x, y, z, tag}, … }.
         m.add_method("entities", |lua, w, (dim, x0, z0, x1, z1): (u8, i32, i32, i32, i32)| {
             let out = lua.create_table()?;
-            for c in w.chunks_in(lua, dim, (x0, z0, x1, z1), "entities")? {
+            w.visit(lua, dim, (x0, z0, x1, z1), "entities", |c| {
                 for e in &c.entities {
-                    let pos: Vec<f64> = match get(e, "Pos") {
-                        Some(Tag::List(l)) => l.iter().filter_map(|v| match v {
-                            Tag::Double(d) => Some(*d),
-                            Tag::Float(f) => Some(f64::from(*f)),
-                            _ => None,
-                        }).collect(),
-                        _ => Vec::new(),
-                    };
-                    let [x, y, z] = pos[..] else { continue };
-                    if !in_rect((x.floor() as i32, 0, z.floor() as i32), (x0, z0, x1, z1)) || out.raw_len() >= MAX_RESULTS {
+                    let Some([x, y, z]) = scan::entity_position(e) else { continue };
+                    if !in_rect((x.floor() as i32, 0, z.floor() as i32), (x0, z0, x1, z1)) {
                         continue;
                     }
                     let t = lua.create_table()?;
@@ -303,8 +291,10 @@ impl UserData for LuaWorld {
                     t.set("z", z)?;
                     t.set("tag", tag_ud(lua, "", e)?)?;
                     out.push(t)?;
+                    if out.raw_len() >= MAX_RESULTS { return Ok(false) }
                 }
-            }
+                Ok(true)
+            })?;
             Ok(out)
         });
         // Replace (or add) the block entity at (x, y, z) with `tag`
@@ -342,10 +332,7 @@ impl UserData for LuaWorld {
         // A box: `w:fill(dim, x0, y0, z0, x1, y1, z1, block, { replace = "dirt" })`
         // → blocks changed (at most 4 million per call).
         m.add_method("fill", |lua, w, (dim, x0, y0, z0, x1, y1, z1, block, opts): (u8, i32, i32, i32, i32, i32, i32, String, Option<Table>)| {
-            let vol = (u64::from((x1 - x0).unsigned_abs()) + 1) * (u64::from((y1 - y0).unsigned_abs()) + 1) * (u64::from((z1 - z0).unsigned_abs()) + 1);
-            if vol > 4_000_000 {
-                return Err(mlua::Error::runtime(format!("fill: {vol} blocks is over the 4 000 000 limit — split the box")));
-            }
+            scan::check_fill([x0, y0, z0], [x1, y1, z1]).map_err(mlua::Error::runtime)?;
             let replace: Option<String> = opts.map(|o| o.get("replace")).transpose()?.flatten();
             if let Some(rt) = lua.app_data_ref::<Rt>() {
                 rt.check()?;

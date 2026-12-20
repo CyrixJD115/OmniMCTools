@@ -21,6 +21,7 @@ pub enum InspectMsg {
     X(String),
     Z(String),
     Locate,
+    Region,
     Select(i32, i32),
     Report(Arc<Report>),
     CopySnbt,
@@ -45,6 +46,7 @@ impl Default for Inspect {
 /// What the inspector shows for one chunk.
 #[derive(Debug, Default)]
 pub struct Report {
+    pub dim: u8,
     pub cx: i32,
     pub cz: i32,
     pub exists: bool,
@@ -81,9 +83,12 @@ fn ticks(t: i64) -> String {
 
 /// Build the report (blocking; run on a worker).
 pub fn report(store: &Store, dim: u8, cx: i32, cz: i32) -> Report {
-    let mut r = Report { cx, cz, ..Default::default() };
+    let mut r = Report { dim, cx, cz, ..Default::default() };
     r.facts.push(("Chunk".into(), format!("{cx}, {cz}")));
-    r.facts.push(("Blocks".into(), format!("{}, {} → {}, {}", cx * 16, cz * 16, cx * 16 + 15, cz * 16 + 15)));
+    let (bx, bz) = (i64::from(cx)*16, i64::from(cz)*16);
+    r.facts.push(("Blocks".into(), format!("{}, {} → {}, {}", bx,bz,bx+15,bz+15)));
+    let (rx, rz) = (bx.div_euclid(512)*512,bz.div_euclid(512)*512);
+    r.facts.push(("Region bounds".into(),format!("{rx}, {rz} → {}, {}",rx+511,rz+511)));
     r.facts.push(("Region".into(), format!("r.{}.{}  (local {}, {})", cx.div_euclid(32), cz.div_euclid(32), cx.rem_euclid(32), cz.rem_euclid(32))));
     let chunk: Option<Chunk> = match store {
         Store::Java(w) => {
@@ -104,7 +109,10 @@ pub fn report(store: &Store, dim: u8, cx: i32, cz: i32) -> Report {
             if let Ok(Some(nbt)) = w.read_chunk_nbt(dim, cx, cz) {
                 r.snbt = Some(omt_nbt::snbt::to_snbt_pretty(&nbt.tag));
             }
-            w.read_chunk(dim, cx, cz).ok().flatten()
+            match w.read_chunk(dim,cx,cz) {
+                Ok(chunk)=>chunk,
+                Err(e)=>{r.facts.push(("Read error".into(),e.to_string())); return r;}
+            }
         }
         Store::Bedrock(w) => {
             if let Ok(mut recs) = w.chunk_records(dim, cx, cz) {
@@ -123,7 +131,10 @@ pub fn report(store: &Store, dim: u8, cx: i32, cz: i32) -> Report {
                     r.storage.push((label, format!("{} bytes", v.len())));
                 }
             }
-            w.read_chunk(dim, cx, cz).ok().flatten()
+            match w.read_chunk(dim,cx,cz) {
+                Ok(chunk)=>chunk,
+                Err(e)=>{r.facts.push(("Read error".into(),e.to_string())); return r;}
+            }
         }
     };
     let Some(c) = chunk else {
@@ -144,7 +155,21 @@ pub fn report(store: &Store, dim: u8, cx: i32, cz: i32) -> Report {
     if let (Some(lo), Some(hi)) = (c.slices.keys().next(), c.slices.keys().next_back()) {
         r.facts.push(("Sections".into(), format!("{} (Y {} → {})", c.slices.len(), *lo as i32 * 16, *hi as i32 * 16 + 15)));
     }
-    r.blocks = histogram(c.slices.values().flat_map(|s| s.indices.iter().filter_map(|&i| s.palette.get(i as usize)).filter(|b| b.name != omt_world::BlockState::AIR && b.name != "minecraft:cave_air" && b.name != "minecraft:void_air").map(|b| b.name.clone())));
+    // Count palette indices first. Allocate names only for distinct blocks.
+    let mut counts=std::collections::HashMap::new();
+    for slice in c.slices.values() {
+        let mut freq=vec![0usize;slice.palette.len()];
+        for &i in &slice.indices {
+            if let Some(n)=freq.get_mut(i as usize) {*n+=1;}
+        }
+        for (state,n) in slice.palette.iter().zip(freq) {
+            if n>0 && !matches!(state.name.as_str(), "minecraft:air"|"minecraft:cave_air"|"minecraft:void_air") {
+                *counts.entry(state.name.as_str()).or_insert(0usize)+=n;
+            }
+        }
+    }
+    r.blocks=counts.into_iter().map(|(k,n)|(k.to_string(),n)).collect();
+    r.blocks.sort_by(|a,b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     r.facts.push(("Non-air blocks".into(), r.blocks.iter().map(|(_, n)| n).sum::<usize>().to_string()));
     let mut biomes: Vec<String> = c.java_biomes.values().flat_map(|b| b.palette.iter().cloned()).collect();
     if let Some(slots) = &c.bedrock_biomes {
@@ -198,12 +223,14 @@ fn bedrock_tag_name(tag: u8) -> &'static str {
 pub fn tab<'a, M: Clone + 'a>(st: &'a Inspect, on: impl Fn(InspectMsg) -> M + Clone + 'a) -> Element<'a, M> {
     let (o1, o2, o3, o4) = (on.clone(), on.clone(), on.clone(), on.clone());
     let mut col = column![
+        note("Enter X and Z. Jump to a chunk or the center of a region."),
         switch("Select chunks by clicking the map", st.click_select, move |v| o1(InspectMsg::ClickSelect(v))),
         row![
-            text("Chunk").size(12),
+
             text_input("X", &st.text.0).on_input(move |s| o2(InspectMsg::X(s))).on_submit(o4(InspectMsg::Locate)).size(12).width(70).style(style::input()),
             text_input("Z", &st.text.1).on_input(move |s| o3(InspectMsg::Z(s))).on_submit(on(InspectMsg::Locate)).size(12).width(70).style(style::input()),
-            panelui::action("Locate", Some(on(InspectMsg::Locate))),
+            panelui::action("Chunk", Some(on(InspectMsg::Locate))),
+            panelui::action("Region", Some(on(InspectMsg::Region))),
         ]
         .spacing(4)
         .align_y(Alignment::Center),

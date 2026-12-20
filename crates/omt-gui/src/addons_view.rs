@@ -43,7 +43,10 @@ impl OmniMCTools {
     /// The application's update: every message, then keep the open
     /// world's packs applied.
     pub(crate) fn step(&mut self, m: Message) -> Task<Message> {
+        let log = self.settings.debug_log.then(|| (crate::diagnostic::event(&m), std::time::Instant::now()));
         let t = self.update(m);
+        self.sync_presence();
+        if let Some((event, start)) = log { crate::diagnostic::record(event, start.elapsed()); }
         Task::batch([t, self.sync_world_packs(), self.refresh_iso_textures(), self.sync_ext_tools()])
     }
 
@@ -58,7 +61,8 @@ impl OmniMCTools {
         let mut tasks = Vec::new();
         for (i, tab) in self.sessions.iter_mut().enumerate() {
             if let crate::SessionTab { sess: Some(sess), ui: crate::Ui::Viewer(ui), .. } = tab {
-                tasks.push(ui.iso_pump(sess.store.as_ref()).map(move |m| Message::View(i, m)));
+                let uid = tab.uid;
+                tasks.push(ui.iso_pump(sess.store.as_ref()).map(move |m| Message::SessionReply(uid,Box::new(Message::View(i,m)))));
             }
         }
         Task::batch(tasks)

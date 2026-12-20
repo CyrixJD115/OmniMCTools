@@ -495,3 +495,45 @@ fn empty_list_element_type_is_preserved_via_hints() {
     let faithful = omt_nbt::write_with_list_hints(&parsed, ByteOrder::Little, &hints).unwrap();
     assert_eq!(faithful, game_bytes, "no-op round trip is byte-faithful");
 }
+
+#[test]
+fn malformed_snbt_is_a_located_error() {
+    use omt_nbt::snbt::from_snbt;
+    assert!(from_snbt(&"[".repeat(50_000)).is_err());
+    for bad in [r#""\界""#, "{:1}", "[1,2s]", "[L;1.2d]", "[I;2147483648L]"] {
+        assert!(from_snbt(bad).is_err(), "{bad}");
+    }
+    let err = from_snbt("[B;\n  128]").unwrap_err();
+    assert_eq!((err.line, err.col), (2, 3));
+    assert_eq!(from_snbt("[B; -128, 127b,]").unwrap(), Tag::ByteArray(vec![-128, 127]));
+}
+
+#[test]
+fn oversized_names_and_inflated_payloads_are_rejected() {
+    let nbt = Nbt { name: "🐝".repeat(12000), tag: Tag::Int(42) };
+    assert!(omt_nbt::write(&nbt, ByteOrder::Big).is_err());
+    assert!(omt_nbt::write(&nbt, ByteOrder::Little).is_ok());
+    for kind in [Container::Gzip, Container::Zlib, Container::Raw] {
+        let encoded = kind.encode(&[0; 2048]);
+        assert!(Container::decode_limited(&encoded, 2047).is_err());
+        assert_eq!(Container::decode_limited(&encoded, 2048).unwrap().0.len(), 2048);
+    }
+}
+
+#[test]
+fn document_roundtrip_keeps_container_order_and_typed_empty_lists() {
+    use omt_nbt::NbtDocument;
+    let path=std::path::Path::new("world.dat");
+    for order in [ByteOrder::Big, ByteOrder::Little] {
+        for kind in [Container::Raw,Container::Gzip,Container::Zlib] {
+            let bytes=kind.encode(&omt_nbt::write(&demo_tree(),order).unwrap());
+            let doc=NbtDocument::from_bytes(path,&bytes).unwrap();
+            assert_eq!(doc.nbt,demo_tree());
+            assert_eq!(doc.to_bytes().unwrap(),bytes);
+        }
+    }
+    let bytes=[10,0,0,0,13,0,0,0, 10,0,0,9,1,0,b'k',10,0,0,0,0,0, 0,0];
+    let doc=NbtDocument::from_bytes(path,&bytes).unwrap();
+    assert_eq!(doc.to_bytes().unwrap(),bytes);
+    assert!(NbtDocument::from_bytes(path,&[10,0,0,0,10,0,0,0]).is_err());
+}

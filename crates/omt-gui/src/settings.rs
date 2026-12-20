@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 pub struct Settings {
     /// UI scale (UMT: "Scale Factor", up to 200%).
     pub scale_factor: f32,
+    /// Use in-app window controls in place of the system title bar.
+    pub frameless: bool,
     /// Where workspaces (world copies) live; empty = platform default.
     pub working_dir: Option<PathBuf>,
     /// Extra folders scanned for worlds (Java `saves`, Bedrock `minecraftWorlds`, any folder of worlds).
@@ -30,6 +32,8 @@ pub struct Settings {
     pub skip_partial_chunks: bool,
     /// Write a debug log next to the settings file.
     pub debug_log: bool,
+    /// Empty disables Discord Rich Presence.
+    pub discord_application_id: String,
     /// Recently opened worlds (most recent first).
     pub recent: Vec<PathBuf>,
     /// Map quality: chunk reads per map tile (Auto adapts to free memory).
@@ -81,6 +85,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             scale_factor: 1.0,
+            frameless: false,
             working_dir: None,
             world_folders: Vec::new(),
             auto_detect_folders: true,
@@ -89,6 +94,7 @@ impl Default for Settings {
             confirm_prune: true,
             skip_partial_chunks: true,
             debug_log: false,
+            discord_application_id: String::new(),
             recent: Vec::new(),
             map_quality: crate::mapdata::MapQuality::Auto,
             map_memory_mb: 0,
@@ -147,14 +153,19 @@ impl Settings {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
         let text = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
-        let tmp = path.with_extension("toml.tmp");
-        std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+        if !self.discord_application_id.is_empty() && !crate::presence::valid_id(&self.discord_application_id) {
+            return Err("Enter a numeric Discord application ID or leave it blank to disable presence.".into());
+        }
+        use std::io::Write;
+        let mut tmp = tempfile::NamedTempFile::new_in(config_dir()).map_err(|e| e.to_string())?;
+        tmp.write_all(text.as_bytes()).and_then(|_| tmp.as_file().sync_all()).map_err(|e| e.to_string())?;
+        tmp.persist(path).map(|_| ()).map_err(|e| e.to_string())
     }
 
     fn sanitized(mut self) -> Self {
-        self.scale_factor = self.scale_factor.clamp(0.5, 2.0);
+        self.scale_factor = if self.scale_factor.is_finite() { self.scale_factor.clamp(0.5, 2.0) } else { 1.0 };
         self.recent.truncate(12);
+        if !crate::presence::valid_id(&self.discord_application_id) { self.discord_application_id.clear(); }
         if self.map_memory_mb != 0 {
             self.map_memory_mb = self.map_memory_mb.clamp(64, 16_384);
         }
@@ -163,6 +174,23 @@ impl Settings {
         self.map_detail_bias = self.map_detail_bias.clamp(-2, 2);
         self.bookmarks.truncate(500);
         self
+    }
+
+    /// Retain changes owned by other screens when applying a draft or
+    /// resetting settings. Theme and recent worlds can be reset or cleared
+    /// on the Settings page, so those remain under the draft's control.
+    pub fn sync_live_preferences(&mut self, live: &Self) {
+        self.favorites.clone_from(&live.favorites);
+        self.bookmarks.clone_from(&live.bookmarks);
+        self.viewer.clone_from(&live.viewer);
+        self.rail_collapsed = live.rail_collapsed;
+        self.library_grid = live.library_grid;
+        self.library_sort = live.library_sort;
+        self.texture_pack.clone_from(&live.texture_pack);
+        self.addons.clone_from(&live.addons);
+        self.world_packs = live.world_packs;
+        self.covers.clone_from(&live.covers);
+        self.pruner_look = live.pruner_look;
     }
 
     /// Apply a map-toolbar change.
@@ -229,8 +257,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn resetting_scale_and_theme_keeps_library_and_packs() {
+        let live = Settings {
+            scale_factor: 1.5,
+            theme: crate::style::ThemeKind::Aether,
+            favorites: vec!["old world".into()],
+            texture_pack: crate::textures::TexChoice::Off,
+            ..Settings::default()
+        };
+        let mut draft = Settings::default();
+        draft.sync_live_preferences(&live);
+        assert_eq!(draft.favorites, live.favorites);
+        assert_eq!(draft.texture_pack, live.texture_pack);
+        assert_eq!(draft.theme, crate::style::ThemeKind::Deepslate);
+        assert_eq!(draft.scale_factor, 1.0);
+        let invalid = Settings { scale_factor: f32::NAN, ..live };
+        assert_eq!(invalid.sanitized().scale_factor, 1.0);
+    }
+
+    #[test]
     fn toml_roundtrip_and_defaults() {
-        let mut s = Settings { scale_factor: 1.5, skip_partial_chunks: false, ..Default::default() };
+        let mut s = Settings { frameless: true, scale_factor: 1.5, skip_partial_chunks: false, ..Default::default() };
         s.push_recent("/a".into());
         s.push_recent("/b".into());
         s.push_recent("/a".into());
@@ -242,6 +289,7 @@ mod tests {
         let partial: Settings = toml::from_str("scale_factor = 9.0").unwrap();
         assert!(partial.skip_partial_chunks);
         assert_eq!(partial.clone().sanitized().scale_factor, 2.0);
+        assert!(!partial.frameless);
         // Older settings files (no map keys) get map defaults; out-of-range
         // values are clamped.
         assert_eq!(partial.map_quality, crate::mapdata::MapQuality::Auto);

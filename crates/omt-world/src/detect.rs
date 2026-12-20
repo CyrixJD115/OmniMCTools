@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use omt_nbt::{BedrockLevelDat, ByteOrder, Container, Nbt};
-use thiserror:: Error;
+use thiserror::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorldSource {
@@ -25,6 +25,8 @@ pub enum DetectError {
     },
     #[error("bad level.dat: {0}")]
     Nbt(#[from] omt_nbt::Error),
+    #[error(transparent)]
+    Workspace(#[from] crate::WorkspaceError),
 }
 
 /// Which side of the fork a path is, plus the parsed level.dat when found.
@@ -45,6 +47,9 @@ pub enum Detected {
 /// u32 LE is a small storage version (8..=10 today); Java level.dat is
 /// gzip-compressed big-endian NBT.
 pub fn detect(path: &Path) -> Result<Detected, DetectError> {
+    if crate::console::is_3ds(path) || crate::console::is_wii_u(path) {
+        return Err(DetectError::NotAWorld("Console saves support read-only inspection. Use omt inspect or omt chunks.".into()));
+    }
     if path.is_file() {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
         let lower = name.to_ascii_lowercase();
@@ -62,7 +67,7 @@ pub fn detect(path: &Path) -> Result<Detected, DetectError> {
 
     let level_dat = path.join("level.dat");
     if level_dat.is_file() {
-        let bytes = std::fs::read(&level_dat)
+        let bytes = omt_nbt::document::read_bounded(&level_dat)
             .map_err(|source| DetectError::Io { path: level_dat.clone(), source })?;
         if looks_bedrock(&bytes) {
             let ld = BedrockLevelDat::parse(&bytes)?;
@@ -88,7 +93,7 @@ pub fn looks_bedrock(bytes: &[u8]) -> bool {
     }
     let ver = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
     let len = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
-    (1..=64).contains(&ver) && 8 + len <= bytes.len() + 16
+    (1..=64).contains(&ver) && len <= bytes.len().saturating_add(8)
 }
 
 /// Edition-neutral summary for the world browser / `omt inspect`.
@@ -158,36 +163,28 @@ impl WorldSummary {
                     bedrock_storage_version: None,
                     bedrock_last_opened: None,
                     gamemode: data.get("GameType").and_then(|t| t.as_i64()).map(|v| v as i32),
-                    time_played_seconds: data.get("Time").and_then(|t| t.as_i64()),
+                    time_played_seconds: data.get("Time").and_then(|t| t.as_i64()).filter(|v| *v >= 0).map(|v| v / 20),
                     spawn: java_spawn_xz(data),
-                    icon: None,
+                    icon: Some(root.join("icon.png")).filter(|p| p.is_file()),
                     below_floor,
                 })
             }
-            Detected::Archive(p) => Ok(Self {
-                edition: crate::Edition::Bedrock, // refined when the zip is opened (M1)
-                source: WorldSource::Archive,
-                root: p.clone(),
-                name: p
-                    .file_stem()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("archive")
-                    .to_string(),
-                java_data_version: None,
-                bedrock_storage_version: None,
-                bedrock_last_opened: None,
-                gamemode: None,
-                time_played_seconds: None,
-                spawn: None,
-                icon: None,
-                below_floor: false,
-            }),
+            Detected::Archive(p) => {
+                let ws = crate::Workspace::open(p, &crate::workspace::default_base())?;
+                let mut summary = Self::from_detected(&detect(ws.root())?)?;
+                summary.source = WorldSource::Archive;
+                summary.root = p.clone();
+                summary.icon = None;
+                Ok(summary)
+            }
         }
     }
 }
 
 fn read_levelname_txt(root: &Path) -> Option<String> {
-    let raw = std::fs::read(root.join("levelname.txt")).ok()?;
+    let file = root.join("levelname.txt");
+    if file.metadata().ok()?.len() > 65536 { return None; }
+    let raw = std::fs::read(file).ok()?;
     // levelname.txt is UTF-8 on modern Bedrock; strip BOM and CRLF.
     let s = String::from_utf8_lossy(&raw);
     let t = s.trim_start_matches('\u{feff}').trim_end();

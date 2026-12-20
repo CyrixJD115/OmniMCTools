@@ -7,11 +7,15 @@
 //! a workspace copy (Save / Save As / Close); the Map Viewer opens worlds
 //! in place, read-only. This module owns state and routes messages.
 
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod addons_view;
 mod appearance;
 mod assets;
+mod console_view;
 mod converter;
 mod dictionary;
+mod diagnostic;
 mod editor;
 mod editor_actions;
 mod editor_view;
@@ -19,6 +23,7 @@ mod ext_tools;
 mod ext_ui;
 mod extensions;
 mod filter;
+mod frame;
 mod handlers;
 mod home;
 mod ldb_view;
@@ -30,18 +35,22 @@ mod maplook;
 mod maprail;
 mod maptile;
 mod mapview;
+mod mojang;
 mod mapview_overlay;
 mod panelui;
 mod chunkread;
 mod nbt_session;
 mod pruner;
+mod presence;
 mod rows;
 mod session;
 mod settings;
 mod settings_view;
 mod shell;
 mod sources;
+mod standalone;
 mod style;
+mod tabs;
 mod textures;
 mod viewer;
 mod viewer_ext;
@@ -75,7 +84,8 @@ use iced::{Alignment, Element, Length, Subscription, Task};
 use omt_script::Manager;
 
 use converter::{ConvMsg, ConverterState};
-use editor::{EditorMsg, EditorTab};
+use editor::EditorMsg;
+use standalone::{HexMsg, StandaloneTab};
 use extensions::ExtMsg;
 use library::{LibMsg, Library};
 use nbt_session::{NbtMsg, NbtSession};
@@ -87,12 +97,14 @@ use settings_view::SettingsMsg;
 use viewer::{ViewerMsg, ViewerState};
 
 fn main() -> iced::Result {
-    iced::application(OmniMCTools::new, OmniMCTools::step, OmniMCTools::view)
+    let settings = Settings::load();
+    let decorations = !settings.frameless;
+    iced::application(move || OmniMCTools::new(settings.clone()), OmniMCTools::step, OmniMCTools::view)
         .title(OmniMCTools::title)
         .theme(|_s: &OmniMCTools| style::omnitheme())
-        .scale_factor(|s: &OmniMCTools| s.settings.scale_factor)
+        .scale_factor(OmniMCTools::display_scale)
         .subscription(OmniMCTools::subscription)
-        .window(iced::window::Settings { size: iced::Size::new(1440.0, 900.0), min_size: Some(iced::Size::new(960.0, 600.0)), icon: app_icon(), ..Default::default() })
+        .window(iced::window::Settings { size: iced::Size::new(1440.0, 900.0), min_size: Some(iced::Size::new(960.0, 600.0)), icon: app_icon(), decorations, exit_on_close_request: false, ..Default::default() })
         .run()
 }
 
@@ -115,6 +127,7 @@ fn take<T>(s: &Slot<T>) -> Option<T> {
 /// Every navigable page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
+    Console,
     Home,
     Library,
     Tool(App),
@@ -128,6 +141,9 @@ pub enum Page {
 
 #[derive(Debug, Clone)]
 pub enum Message {
+    Window(frame::WindowMsg),
+    CycleTab(bool),
+    CloseTab,
     Nav(Page),
     ToggleRail,
     SetTheme(style::ThemeKind),
@@ -143,6 +159,10 @@ pub enum Message {
     Picked(App, Option<PathBuf>),
     SessionOpened(App, PathBuf, Result<Slot<WorldSession>, String>),
     OpenSettings,
+    ConsoleReady(Result<Slot<console_view::Preview>, String>),
+    CopyConsole,
+    CopyCatalog,
+    Recoveries(Result<Vec<PathBuf>, String>),
     Ext(ExtMsg),
     ExtTool(ext_tools::ExtToolMsg),
     Settings(SettingsMsg),
@@ -151,6 +171,9 @@ pub enum Message {
     FilePicked(Option<PathBuf>),
     CloseDoc(usize),
     Doc(usize, EditorMsg),
+    Hex(usize, HexMsg),
+    DocReply(u64, EditorMsg),
+    SessionReply(u64, Box<Message>),
     // World sessions
     Nbt(usize, NbtMsg),
     Prune(usize, PrunerMsg),
@@ -180,6 +203,9 @@ enum Ui {
 }
 
 struct SessionTab {
+    uid: u64,
+    /// Retain both paths while the background saver owns the session.
+    paths: tabs::WorldPaths,
     /// `None` while a background save holds the session.
     sess: Option<WorldSession>,
     ui: Ui,
@@ -190,8 +216,11 @@ struct SessionTab {
 }
 
 struct OmniMCTools {
+    presence: Option<presence::Presence>,
     settings: Settings,
     settings_draft: Settings,
+    recoveries: Vec<PathBuf>,
+    console: Option<console_view::Preview>,
     /// App-wide Lua extension host state (see `omt-script`).
     ext: Arc<Manager>,
     /// Extension tools: discovered + open tabs.
@@ -201,7 +230,8 @@ struct OmniMCTools {
     library: Library,
     scanning: bool,
     opening: bool,
-    docs: Vec<EditorTab>,
+    opening_write: Option<PathBuf>,
+    docs: Vec<StandaloneTab>,
     sessions: Vec<SessionTab>,
     screen: Page,
     status: String,
@@ -209,14 +239,13 @@ struct OmniMCTools {
 }
 
 impl OmniMCTools {
-    fn new() -> (Self, Task<Message>) {
-        let settings = Settings::load();
-        style::set_theme(settings.theme);
-        mapdata::set_config(settings.map_config());
-        let ext_root = settings::config_dir().join("extensions");
-        let mut app = Self {
+    fn initial_state(settings: Settings, ext_root: PathBuf) -> Self {
+        let app = Self {
+            presence: None,
             settings_draft: settings.clone(),
-            ext: Arc::new(Manager::open(&ext_root)),
+            recoveries: Vec::new(),
+            console: None,
+            ext: Arc::new(Manager::open(ext_root)),
             hub: Default::default(),
             ext_status: String::new(),
             settings,
@@ -224,13 +253,22 @@ impl OmniMCTools {
             library: Library::default(),
             scanning: false,
             opening: false,
+            opening_write: None,
             docs: Vec::new(),
             sessions: Vec::new(),
             screen: Page::Home,
-            status: "ready — everything stays on this computer".into(),
+            status: "Ready".into(),
             tex: appearance::TexState::default(),
         };
         app.ext.set_master(app.settings.extensions);
+        app
+    }
+
+    fn new(settings: Settings) -> (Self, Task<Message>) {
+        style::set_theme(settings.theme);
+        mapdata::set_config(settings.map_config());
+        let ext_root = settings::config_dir().join("extensions");
+        let mut app = Self::initial_state(settings, ext_root);
         // `omt-gui [FILE…]` opens each path as a document tab;
         // `omt-gui --app map|nbt|pruner|converter WORLD` opens a world;
         // `omt-gui --page worlds|settings|extensions|map|…` opens a page.
@@ -245,7 +283,7 @@ impl OmniMCTools {
                     Some("pruner") => App::Pruner,
                     Some("converter") => App::Converter,
                     other => {
-                        app.status = format!("--app expects map, nbt, pruner or converter (got {other:?})");
+                        app.status = format!("--app expects map, editor, nbt, pruner or converter (got {other:?})");
                         continue;
                     }
                 };
@@ -272,17 +310,9 @@ impl OmniMCTools {
                 };
                 continue;
             }
-            let path = PathBuf::from(arg);
-            match EditorTab::open(&path) {
-                Ok(mut tab) => {
-                    tab.set_extensions(app.ext.clone());
-                    app.docs.push(tab);
-                    app.screen = Page::Doc(app.docs.len() - 1);
-                }
-                Err(e) => app.status = format!("open failed: {e}"),
-            }
+            app.open_document(PathBuf::from(arg));
         }
-        let scan = app.rescan();
+        let scan = Task::batch([app.rescan(), app.check_recovery()]);
         let tex = Task::batch([app.load_textures(), crate::addons_view::debug_import()]);
         let open = match launch {
             Some((kind, world)) => app.open_session(kind, world),
@@ -293,8 +323,9 @@ impl OmniMCTools {
 
     fn title(&self) -> String {
         let t = match self.screen {
-            Page::Doc(i) => self.docs.get(i).map(|d| d.title.clone()),
+            Page::Doc(i) => self.docs.get(i).map(|d| d.title().clone()),
             Page::Session(i) => self.sessions.get(i).map(|s| format!("{} — {}", s.title, s.app.name())),
+            Page::Console => Some("Console save".into()),
             Page::Settings => Some("Settings".into()),
             Page::Extensions => Some("Extensions".into()),
             Page::ExtTool(uid) => self.hub.tool(uid).map(|t| t.title.clone()),
@@ -308,27 +339,28 @@ impl OmniMCTools {
         }
     }
 
+    fn check_recovery(&self) -> Task<Message> {
+        let base = self.settings.workspace_base();
+        Task::perform(blocking(move || {
+            omt_world::workspace::recoverable(&base).map_err(|e| e.to_string())
+        }), Message::Recoveries)
+    }
+
     fn rescan(&mut self) -> Task<Message> {
         self.scanning = true;
         let roots = worlds::scan_roots(&self.settings);
         Task::perform(blocking(move || worlds::discover(&roots)), Message::Scanned)
     }
 
+    fn display_scale(&self) -> f32 {
+        // Preview draft changes while Settings is visible. Keep Save
+        // enabled and revert to the applied scale when navigating away.
+        if self.screen == Page::Settings { self.settings_draft.scale_factor } else { self.settings.scale_factor }
+    }
+
     fn save_settings(&mut self) {
         // Keep the Settings page draft in step with changes made elsewhere.
-        self.settings_draft.favorites = self.settings.favorites.clone();
-        self.settings_draft.bookmarks = self.settings.bookmarks.clone();
-        self.settings_draft.viewer = self.settings.viewer.clone();
-        self.settings_draft.theme = self.settings.theme;
-        self.settings_draft.rail_collapsed = self.settings.rail_collapsed;
-        self.settings_draft.library_grid = self.settings.library_grid;
-        self.settings_draft.library_sort = self.settings.library_sort;
-        self.settings_draft.recent = self.settings.recent.clone();
-        self.settings_draft.texture_pack = self.settings.texture_pack.clone();
-        self.settings_draft.addons = self.settings.addons.clone();
-        self.settings_draft.world_packs = self.settings.world_packs;
-        self.settings_draft.covers = self.settings.covers.clone();
-        self.settings_draft.pruner_look = self.settings.pruner_look;
+        self.settings_draft.sync_live_preferences(&self.settings);
         if let Err(e) = self.settings.save() {
             self.status = format!("could not save settings: {e}");
         }
@@ -338,9 +370,12 @@ impl OmniMCTools {
         if self.opening {
             return Task::none();
         }
-        // Already open in this app → just switch to it.
-        if let Some(i) = self.sessions.iter().position(|s| s.app == app && s.sess.as_ref().is_some_and(|x| x.origin() == path)) {
-            self.screen = Page::Session(i);
+        if omt_world::console::is_3ds(&path) || omt_world::console::is_wii_u(&path) {
+            self.opening = true;
+            self.status = "Reading console save…".into();
+            return Task::perform(blocking(move || console_view::Preview::load(&path).map(slot)), Message::ConsoleReady);
+        }
+        if !self.reserve_world(app, &path) {
             return Task::none();
         }
         self.opening = true;
@@ -352,9 +387,27 @@ impl OmniMCTools {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::Window(m) => return self.handle_window(m),
+            Message::CycleTab(reverse) => {
+                if let Some(page) = self.next_tab(reverse) {
+                    return self.update(Message::Nav(page));
+                }
+            }
+            Message::CloseTab => {
+                if let Some(close) = tabs::close(self.screen) {
+                    return self.update(close);
+                }
+            }
             Message::Nav(p) => {
+                if let Page::Session(i) = self.screen && let Some(tab) = self.sessions.get_mut(i) {
+                    tab.confirm_close = false;
+                }
                 if p == Page::Settings {
-                    self.settings_draft = self.settings.clone();
+                    if self.screen != Page::Settings {
+                        self.settings_draft = self.settings.clone();
+                    }
+                    self.screen = p;
+                    return self.check_recovery();
                 }
                 if p == Page::Extensions {
                     self.ext.reload();
@@ -368,6 +421,7 @@ impl OmniMCTools {
             }
             Message::SetTheme(t) => {
                 self.settings.theme = t;
+                self.settings_draft.theme = t;
                 style::set_theme(t);
                 self.save_settings();
             }
@@ -411,6 +465,27 @@ impl OmniMCTools {
                 self.worlds = w;
                 self.library.refresh(&self.worlds, &self.settings);
             }
+            Message::ConsoleReady(result) => {
+                self.opening = false;
+                match result {
+                    Ok(value) => {
+                        self.console = take(&value);
+                        self.screen = Page::Console;
+                        self.status = "Console save opened read-only".into();
+                    }
+                    Err(e) => self.status = e,
+                }
+            }
+            Message::CopyCatalog => {
+                self.ext_status = "Copied the project catalog link".into();
+                return iced::clipboard::write(omt_extensions::builtin::CATALOG_URL.to_owned());
+            }
+            Message::CopyConsole => {
+                if let Some(value) = self.console.as_ref().and_then(|p| p.snbt.clone()) {
+                    self.status = "Copied level.dat as SNBT".into();
+                    return iced::clipboard::write(value);
+                }
+            }
             Message::OpenWorld(app, p) => return self.open_session(app, p),
             Message::BrowseFolder(app) => {
                 return Task::perform(
@@ -423,7 +498,7 @@ impl OmniMCTools {
                     async {
                         rfd::AsyncFileDialog::new()
                             .set_title("Open a world archive")
-                            .add_filter("World archives", &["mcworld", "mctemplate", "zip"])
+                            .add_filter("World archives", &["mcworld", "mctemplate", "zip", "wii"])
                             .pick_file()
                             .await
                             .map(|h| h.path().to_path_buf())
@@ -435,6 +510,7 @@ impl OmniMCTools {
             Message::Picked(_, None) => {}
             Message::SessionOpened(app, path, res) => {
                 self.opening = false;
+                self.opening_write = None;
                 match res.map(|s| take(&s)) {
                     Ok(Some(sess)) => {
                         self.settings.push_recent(path);
@@ -445,6 +521,15 @@ impl OmniMCTools {
                     Err(e) => self.status = format!("could not open the world: {e}"),
                 }
             }
+            Message::Recoveries(result) => match result {
+                Ok(paths) => {
+                    self.recoveries = paths;
+                    if !self.recoveries.is_empty() {
+                        self.status = format!("{} interrupted workspace(s) available in Settings", self.recoveries.len());
+                    }
+                }
+                Err(e) => self.status = format!("Could not check for interrupted workspaces. {e}"),
+            },
             Message::OpenSettings => return self.update(Message::Nav(Page::Settings)),
             Message::Ext(m) => return self.on_ext(m),
             Message::ExtTool(m) => return self.on_ext_tool(m),
@@ -453,7 +538,8 @@ impl OmniMCTools {
                 return Task::perform(
                     async {
                         rfd::AsyncFileDialog::new()
-                            .add_filter("NBT documents (dat, nbt, mca…)", &["dat", "nbt", "dat_old", "mcstructure", "schematic", "litematic"])
+                            .add_filter("NBT documents", &["dat", "nbt", "dat_old", "mcstructure", "schem", "schematic", "litematic"])
+                            .add_filter("All files", &["*"])
                             .set_title("Open an NBT file")
                             .pick_file()
                             .await
@@ -462,49 +548,77 @@ impl OmniMCTools {
                     Message::FilePicked,
                 );
             }
-            Message::FilePicked(Some(path)) => match EditorTab::open(&path) {
-                Ok(mut tab) => {
-                    tab.set_extensions(self.ext.clone());
-                    self.docs.push(tab);
-                    self.screen = Page::Doc(self.docs.len() - 1);
-                    self.status = format!("opened {}", path.display());
-                }
-                Err(e) => self.status = format!("open failed: {e}"),
-            },
+            Message::FilePicked(Some(path)) => self.open_document(path),
             Message::FilePicked(None) => {}
             Message::CloseDoc(i) => {
                 if i < self.docs.len() {
-                    if self.docs[i].is_dirty() && !self.docs[i].status.starts_with("unsaved") {
-                        self.docs[i].status = "unsaved changes — press ✕ again to discard them".into();
+                    if let Some(tab) = self.docs[i].editor_mut()
+                        && tab.is_dirty() && !tab.status.starts_with("unsaved")
+                    {
+                        tab.status = "unsaved changes — press ✕ again to discard them".into();
                         self.screen = Page::Doc(i);
                         return Task::none();
                     }
                     self.docs.remove(i);
-                    self.screen = Page::Home;
+                    self.screen = match self.screen {
+                        Page::Doc(j) if j > i => Page::Doc(j-1),
+                        Page::Doc(j) if j == i => self.after_close(self.sessions.len() + i, Page::Home),
+                        page => page,
+                    };
+                }
+            }
+            // Results can arrive after a tab has closed, moving every later
+            // tab one place to the left. Never deliver a reply to its neighbour.
+            Message::DocReply(uid, m) => {
+                if let Some(i) = self.docs.iter().position(|t| t.editor_uid() == Some(uid)) {
+                    return self.update(Message::Doc(i, m));
+                }
+            }
+            Message::SessionReply(uid, mut reply) => {
+                let Some(i) = self.sessions.iter().position(|t| t.uid == uid) else {return Task::none()};
+                match reply.as_mut() {
+                    Message::Nbt(n,_) | Message::Conv(n,_) | Message::Prune(n,_) | Message::View(n,_)
+                    | Message::Edit(n,_) | Message::SaveAsPicked(n,_) | Message::SessionSaved(n,_,_) => *n = i,
+                    _ => return Task::none(),
+                }
+                return self.update(*reply);
+            }
+            Message::Hex(i, m) => {
+                if let Some(StandaloneTab::Hex(preview)) = self.docs.get_mut(i) {
+                    return preview.update(m);
                 }
             }
             Message::Doc(i, m) => {
-                if let Some(tab) = self.docs.get_mut(i) {
+                if let Some(tab) = self.docs.get_mut(i).and_then(StandaloneTab::editor_mut) {
                     let tasks = tab.update(m);
                     self.status = tab.status.clone();
-                    return Task::batch(tasks.into_iter().map(move |t| t.map(move |m| Message::Doc(i, m))));
+                    let uid=tab.uid;
+                    return Task::batch(tasks.into_iter().map(move |t| t.map(move |m| Message::DocReply(uid, m))));
                 }
             }
             Message::Nbt(i, m) => {
+                if matches!(m, NbtMsg::Ws(_) | NbtMsg::Doc(_, _)) && let Some(tab) = self.sessions.get_mut(i) {
+                    tab.confirm_close = false;
+                }
                 if let nbt_session::NbtMsg::Loc(locator::LocMsg::MapUi(u)) = &m {
                     self.apply_map_ui(*u);
                 }
-                if let Some(SessionTab { sess: Some(sess), ui: Ui::Nbt(ui), .. }) = self.sessions.get_mut(i) {
-                    return ui.update(sess, m).map(move |m| Message::Nbt(i, m));
+                if let Some(SessionTab { uid, sess: Some(sess), ui: Ui::Nbt(ui), .. }) = self.sessions.get_mut(i) {
+                    let uid = *uid;
+                    return ui.update(sess, m).map(move |m| Message::SessionReply(uid, Box::new(Message::Nbt(i, m))));
                 }
             }
             Message::Prune(i, m) => {
+                if matches!(m, PrunerMsg::Prune | PrunerMsg::Optimize) && let Some(tab) = self.sessions.get_mut(i) {
+                    tab.confirm_close = false;
+                }
                 if let PrunerMsg::MapUi(u) = &m {
                     self.apply_map_ui(*u);
                 }
                 let look_change = matches!(m, PrunerMsg::Look(_));
-                if let Some(SessionTab { sess: Some(sess), ui: Ui::Pruner(ui), .. }) = self.sessions.get_mut(i) {
-                    let t = ui.update(sess, m).map(move |m| Message::Prune(i, m));
+                if let Some(SessionTab { uid, sess: Some(sess), ui: Ui::Pruner(ui), .. }) = self.sessions.get_mut(i) {
+                    let uid = *uid;
+                    let t = ui.update(sess, m, self.settings.confirm_prune).map(move |m| Message::SessionReply(uid, Box::new(Message::Prune(i, m))));
                     if look_change {
                         self.settings.pruner_look = ui.look;
                         self.save_settings();
@@ -513,9 +627,13 @@ impl OmniMCTools {
                 }
             }
             Message::Conv(i, m) => {
+                if let Some(tab) = self.sessions.get_mut(i) {
+                    tab.confirm_close = false;
+                }
                 let base = self.settings.workspace_base();
-                if let Some(SessionTab { sess: Some(sess), ui: Ui::Converter(ui), .. }) = self.sessions.get_mut(i) {
-                    return ui.update(sess, base, m).map(move |m| Message::Conv(i, m));
+                if let Some(SessionTab { uid, sess: Some(sess), ui: Ui::Converter(ui), .. }) = self.sessions.get_mut(i) {
+                    let uid = *uid;
+                    return ui.update(sess, base, m).map(move |m| Message::SessionReply(uid, Box::new(Message::Conv(i, m))));
                 }
             }
             Message::View(_, viewer::ViewerMsg::Host(m)) => return self.update(*m),
@@ -534,8 +652,9 @@ impl OmniMCTools {
                 let marks_before = self.settings.bookmarks.len();
                 let mut task = Task::none();
                 let mut prefs = None;
-                if let Some(SessionTab { sess: Some(sess), ui: Ui::Viewer(ui), .. }) = self.sessions.get_mut(i) {
-                    task = ui.update(sess, &mut self.settings.bookmarks, m).map(move |m| Message::View(i, m));
+                if let Some(SessionTab { uid, sess: Some(sess), ui: Ui::Viewer(ui), .. }) = self.sessions.get_mut(i) {
+                    let uid = *uid;
+                    task = ui.update(sess, &mut self.settings.bookmarks, m).map(move |m| Message::SessionReply(uid, Box::new(Message::View(i, m))));
                     prefs = Some(ui.prefs.clone());
                 }
                 if let Some(p) = prefs
@@ -547,19 +666,24 @@ impl OmniMCTools {
                 return task;
             }
             Message::Edit(i, m) => {
-                if let Some(SessionTab { sess: Some(sess), ui: Ui::Editor(ui), .. }) = self.sessions.get_mut(i) {
-                    return ui.update(sess, m).map(move |m| Message::Edit(i, m));
+                if matches!(m, world_edit::EditMsg::Done(..) | world_edit::EditMsg::Restored { .. }) && let Some(tab) = self.sessions.get_mut(i) {
+                    tab.confirm_close = false;
+                }
+                if let Some(SessionTab { uid, sess: Some(sess), ui: Ui::Editor(ui), .. }) = self.sessions.get_mut(i) {
+                    let uid = *uid;
+                    return ui.update(sess, m).map(move |m| Message::SessionReply(uid, Box::new(Message::Edit(i, m))));
                 }
             }
             Message::SaveSession(i) => return self.save_session(i, None),
             Message::SaveAsSession(i) => {
+                let Some(uid) = self.sessions.get(i).map(|s| s.uid) else {return Task::none()};
                 let bedrock = self.sessions.get(i).and_then(|s| s.sess.as_ref()).is_some_and(|s| s.edition() == omt_world::Edition::Bedrock);
                 return Task::perform(
                     async move {
                         let d = rfd::AsyncFileDialog::new().set_title("Save a copy of the world");
                         if bedrock { d.add_filter("Bedrock world", &["mcworld"]).save_file().await } else { d.save_file().await }.map(|h| h.path().to_path_buf())
                     },
-                    move |p| Message::SaveAsPicked(i, p),
+                    move |p| Message::SessionReply(uid, Box::new(Message::SaveAsPicked(i, p))),
                 );
             }
             Message::SaveAsPicked(i, Some(dest)) => return self.save_session(i, Some(dest)),
@@ -578,7 +702,15 @@ impl OmniMCTools {
                 }
             }
             Message::CloseSession(i) => return self.close_session(i),
-            Message::FocusSearch => return iced::widget::operation::focus(editor_view::search_id()),
+            Message::FocusSearch => {
+                let id = match self.screen {
+                    Page::Doc(_) => editor_view::search_id(),
+                    Page::Session(i) if matches!(self.sessions.get(i).map(|t| &t.ui), Some(Ui::Nbt(ui)) if ui.active_doc().is_some()) => editor_view::search_id(),
+                    Page::Library | Page::Tool(_) => iced::widget::Id::new("world-filters"),
+                    _ => iced::widget::Id::new("global-search"),
+                };
+                return iced::widget::operation::focus(id);
+            }
             Message::ViewerKey(k) => {
                 // Only the viewer session on screen reacts (uNmINeD-style
                 // map navigation: arrows pan, +/− zoom, * resets, Ctrl+G).
@@ -595,14 +727,22 @@ impl OmniMCTools {
                     _ => EditorMsg::Save,
                 };
                 match self.screen {
-                    Page::Doc(i) => return self.update(Message::Doc(i, em)),
+                    Page::Doc(i) if matches!(self.docs.get(i), Some(StandaloneTab::Nbt(_))) => return self.update(Message::Doc(i, em)),
                     Page::Session(i) => {
-                        if let Some(SessionTab { ui: Ui::Nbt(ui), .. }) = self.sessions.get(i)
-                            && let Some(d) = ui.active_doc()
-                        {
+                        let Some(tab) = self.sessions.get(i) else { return Task::none() };
+                        if let Ui::Nbt(ui) = &tab.ui && let Some(d) = ui.active_doc() {
                             return self.update(Message::Nbt(i, NbtMsg::Doc(d, em)));
                         }
+                        let next = match (&tab.ui, em) {
+                            (Ui::Editor(_), EditorMsg::Undo) => Message::Edit(i, world_edit::EditMsg::Undo),
+                            (Ui::Editor(_), EditorMsg::Redo) => Message::Edit(i, world_edit::EditMsg::Redo),
+                            (Ui::Converter(_), EditorMsg::Save) => Message::Conv(i, ConvMsg::PickSave),
+                            (Ui::Editor(_) | Ui::Nbt(_) | Ui::Pruner(_), EditorMsg::Save) if tab.dirty() => Message::SaveSession(i),
+                            _ => return Task::none(),
+                        };
+                        return self.update(next);
                     }
+                    Page::Settings if matches!(em, EditorMsg::Save) => return self.update(Message::Settings(SettingsMsg::Save)),
                     _ => {}
                 }
             }
@@ -612,12 +752,8 @@ impl OmniMCTools {
 
     fn close_session(&mut self, i: usize) -> Task<Message> {
         let Some(tab) = self.sessions.get_mut(i) else { return Task::none() };
-        let unsaved_docs = match &tab.ui {
-            Ui::Nbt(n) => n.dirty_docs(),
-            _ => 0,
-        };
-        let modified = tab.sess.as_ref().is_some_and(|s| s.modified) || unsaved_docs > 0;
-        if tab.busy.is_some() {
+        let modified = tab.dirty();
+        if tab.working() {
             self.status = "wait for the current job to finish".into();
             return Task::none();
         }
@@ -636,7 +772,7 @@ impl OmniMCTools {
         // Indices after `i` shifted down.
         self.screen = match self.screen {
             Page::Session(j) if j > i => Page::Session(j - 1),
-            Page::Session(_) => Page::Tool(tab.app),
+            Page::Session(j) if j == i => self.after_close(i, Page::Tool(tab.app)),
             other => other,
         };
         self.status = if in_place { "world closed".into() } else { "world closed (workspace copy discarded)".into() };
@@ -645,35 +781,40 @@ impl OmniMCTools {
 
     fn add_session(&mut self, app: App, sess: WorldSession) -> Task<Message> {
         let i = self.sessions.len();
+        let uid = editor_actions::next_uid();
         let title = sess.title.clone();
         let (ui, task) = match app {
             App::NbtEditor => (Ui::Nbt(Box::new(NbtSession::new(&sess, self.settings.nether_slicer, self.ext.clone()))), Task::none()),
             App::Pruner => {
                 let mut p = PrunerState::new(0);
                 p.set_look(self.settings.pruner_look);
-                let t = p.load(&sess).map(move |m| Message::Prune(i, m));
+                let t = p.load(&sess).map(move |m| Message::SessionReply(uid, Box::new(Message::Prune(i, m))));
                 (Ui::Pruner(Box::new(p)), t)
             }
             App::Converter => (Ui::Converter(Box::new(ConverterState::new(&sess, self.settings.skip_partial_chunks))), Task::none()),
             App::WorldEditor => {
                 let mut e = world_edit::EditorState::new();
-                let t = e.load(&sess).map(move |m| Message::Edit(i, m));
+                let t = e.load(&sess).map(move |m| Message::SessionReply(uid, Box::new(Message::Edit(i, m))));
                 (Ui::Editor(Box::new(e)), t)
             }
             App::MapViewer => {
                 let mut v = ViewerState::new(&sess, self.settings.viewer.clone());
-                let t = v.load(&sess).map(move |m| Message::View(i, m));
+                let t = v.load(&sess).map(move |m| Message::SessionReply(uid, Box::new(Message::View(i, m))));
                 (Ui::Viewer(Box::new(v)), t)
             }
         };
-        self.sessions.push(SessionTab { sess: Some(sess), ui, title, app, busy: None, confirm_close: false });
+        let paths = tabs::WorldPaths::new(&sess);
+        self.sessions.push(SessionTab { uid, paths, sess: Some(sess), ui, title, app, busy: None, confirm_close: false });
         self.screen = Page::Session(i);
-        self.status = if app.read_only() { format!("opened in the {} (read-only, in place)", app.name()) } else { format!("opened in the {} — you are editing a copy; Save writes it back", app.name()) };
+        self.status = if app.read_only() { format!("opened in the {} (read-only)", app.name()) } else { format!("opened in the {} — you are editing a copy; Save writes it back", app.name()) };
         task
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        let mut subs = vec![iced::event::listen_with(handlers::handle_hotkey)];
+        let mut subs = vec![
+            iced::event::listen_with(handlers::handle_hotkey),
+            iced::window::close_requests().map(|_| Message::Window(frame::WindowMsg::Close)),
+        ];
         // Live progress of running extension callbacks.
         if self.hub.busy() {
             subs.push(iced::time::every(std::time::Duration::from_millis(150)).map(|_| Message::ExtTool(ext_tools::ExtToolMsg::Tick)));
@@ -682,9 +823,9 @@ impl OmniMCTools {
             subs.push(iced::time::every(std::time::Duration::from_millis(250)).map(|_| Message::Tex(appearance::TexMsg::Tick)));
         }
         // 3D camera movement ticks (keys held / mouse captured).
-        for (i, tab) in self.sessions.iter().enumerate() {
+        for tab in &self.sessions {
             if let Ui::Viewer(ui) = &tab.ui {
-                subs.push(ui.subscription().with(i).map(|(i, m)| Message::View(i, m)));
+                subs.push(ui.subscription().with(tab.uid).map(|(uid, m)| Message::SessionReply(uid, Box::new(Message::View(0, m)))));
             }
         }
         Subscription::batch(subs)
@@ -692,11 +833,18 @@ impl OmniMCTools {
 
     fn view(&self) -> Element<'_, Message> {
         let page = container(self.body()).width(Length::Fill).height(Length::Fill).style(style::page());
-        column![self.top_bar(), row![self.rail(), page].height(Length::Fill), self.status_bar()].width(Length::Fill).into()
+        let layout = column![self.top_bar()].extend(self.tab_strip())
+            .push(row![self.rail(), page].height(Length::Fill))
+            .push(self.status_bar()).width(Length::Fill).into();
+        if self.settings.frameless { frame::border(layout) } else { layout }
     }
 
     fn body(&self) -> Element<'_, Message> {
         match self.screen {
+            Page::Console => match self.console.as_ref() {
+                Some(p) => p.view(),
+                None => text("Console save closed").into(),
+            },
             Page::Home => home::view(&self.worlds, &self.settings, self.scanning),
             Page::Library => column![
                 row![assets::heading("WORLDS", style::fg(), 3), space::horizontal(), text(format!("{} worlds", self.worlds.len())).size(12).color(style::muted())].align_y(Alignment::Center),
@@ -706,11 +854,12 @@ impl OmniMCTools {
             .padding(24)
             .into(),
             Page::Tool(app) => home::tool_page(app, &self.library, &self.worlds, &self.settings, self.scanning, self.opening),
-            Page::Settings => settings_view::view(&self.settings_draft, self.settings_draft != self.settings, self.appearance()),
+            Page::Settings => settings_view::view(&self.settings_draft, self.settings_draft != self.settings, self.appearance(), &self.recoveries),
             Page::Extensions => extensions::view(&self.ext, self.settings.extensions, &self.ext_status, &self.hub),
             Page::ExtTool(uid) => self.ext_tool_page(uid),
             Page::Doc(i) => match self.docs.get(i) {
-                Some(tab) => container(editor_view::view(tab, std::rc::Rc::new(move |m| Message::Doc(i, m)))).padding(8).into(),
+                Some(StandaloneTab::Hex(preview)) => preview.view(i),
+                Some(StandaloneTab::Nbt(tab)) => container(editor_view::view(tab, self.settings.friendly_names, std::rc::Rc::new(move |m| Message::Doc(i, m)))).padding(8).into(),
                 None => space::vertical().into(),
             },
             Page::Session(i) => match self.sessions.get(i) {

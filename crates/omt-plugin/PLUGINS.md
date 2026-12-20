@@ -123,6 +123,7 @@ Every callback gets a `&Host` that reaches back into OMT. NBT values are
 | `host.block_entities(dim, …, filter)` | block entities by kind substring |
 | `host.entities(dim, x0,z0,x1,z1, filter)` | entities (mobs, items…) with position + tag SNBT |
 | `host.biome(dim, x,y,z)` / `host.height(dim, x,z)` | biome name / surface Y |
+| `host.block_counts(dim, a, b)` | `Result<BTreeMap<String, u64>, String>` of non-air block counts by ID |
 | `host.block(dim, x,y,z)` | `(name, properties)` |
 | `host.players()` / `host.level()` / `host.chunks(dim)` | player tags / level.dat / chunk list |
 | `host.set_block_entity(dim, x,y,z, snbt)` | write a block entity |
@@ -134,7 +135,22 @@ Every callback gets a `&Host` that reaches back into OMT. NBT values are
 **Writes** (`set_block`, `fill`, `set_block_entity`) work only on an editable
 session (a world opened in the NBT Editor or World Editor). Check
 `ctx.writable()`. The session's **Save** writes them to the real world.
-Long scans report progress and stop when `host.cancelled()`.
+Long scans read one chunk at a time, report progress and stop when the
+user presses **Stop**. Entity and container queries stop at 20,000 results.
+
+Pass two inclusive `[x, y, z]` corners in either order to `block_counts`.
+The host combines all states of each block under its namespaced ID,
+including fluids and excluding air, cave air, void air and missing chunks.
+Cancellation, read failures and more than 20,000 distinct IDs return an error.
+The operation uses the existing JSON protocol. Older hosts return an error
+for the unknown request.
+
+```rust
+let counts = host.block_counts(0, [-16, -64, -16], [15, 15, 15])?;
+let ores = counts.get("minecraft:diamond_ore").copied().unwrap_or(0)
+    + counts.get("minecraft:deepslate_diamond_ore").copied().unwrap_or(0);
+host.notify(format!("{ores} diamond ore blocks"));
+```
 
 ## NBT actions
 

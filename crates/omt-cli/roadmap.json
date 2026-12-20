@@ -1,0 +1,67 @@
+{
+  "updated": "2026-12-19",
+  "about": "OmniMCTools implementation status. PLAN.md has acceptance checks and fixture details.",
+  "legend": {
+    "done": "implemented and tested within the listed scope",
+    "wip": "implemented in part, further work or acceptance checks remain",
+    "next": "planned, not started or early",
+    "alpha": "experimental with documented limits",
+    "dropped": "considered and decided against (kept here so it is not re-raised)"
+  },
+  "sections": [
+    {
+      "name": "Milestones (PLAN.md §4)",
+      "items": [
+        { "status": "done", "title": "M0 · NBT + world foundations", "note": "NBT/SNBT codec both endiannesses, containers, fuzz + property tests" },
+        { "status": "done", "title": "M1 · World open & browse (Java + Bedrock stores)", "note": "Java and Bedrock folders, wrapper ZIPs, .mcworld and .mctemplate, Java LZ4 reads" },
+        { "status": "done", "title": "M2 · NBT editor", "note": "tree editing, tag icons, undo/redo, SNBT, search, read-only hex fallback, multi-root Bedrock records" },
+        { "status": "done", "title": "M3 · Registry + converter core (blocks/biomes/height)", "note": "both directions; 99% Java state coverage via registry-gen" },
+        { "status": "wip", "title": "M4 · Entities, items, block entities and world settings", "note": "double chests, named enchanted books and two-sided signs pass a disk round trip. Other fields and in-game acceptance remain" },
+        { "status": "done", "title": "M5 · Pruner", "note": "box/circle/polygon/split/time/void/optimize engine, `omt prune` CLI + GUI layers; byte-identity tested, in-game load unverified (no runtime here)" },
+        { "status": "done", "title": "M6 · Rendering: Chunk Locator + Slicer", "note": "2D LOD tiles, biome tint, slicer, isometric + 3D views, memory-safe on 1 GB+ worlds" },
+        { "status": "done", "title": "M7 · LevelDB browser + extension system", "note": "LevelDB, Lua and native plugins, shared block histograms, offline catalog" },
+        { "status": "wip", "title": "M8 · GUI polish and releases", "note": "15 themes, window controls, session tabs, settings, recovery and packaging implemented. Native Windows and macOS checks remain" }
+      ]
+    },
+    {
+      "name": "Feature tracks",
+      "items": [
+        { "status": "done", "title": "Core codecs — NBT/SNBT, Anvil regions, LevelDB, subchunk/data3D", "note": "byte-faithful round-trips, fuzz corpus" },
+        { "status": "done", "title": "World open & browse", "note": "archive-aware reader and workspace saves, recoverable copies after interruption" },
+        { "status": "done", "title": "NBT editor", "note": "bounded parsing, SNBT clipboard, revision-based history, multi-root saves and tag icons" },
+        { "status": "done", "title": "Java ⇄ Bedrock conversion", "note": "blocks, 3D biomes, heightmaps, loss ledger; registry-driven" },
+        { "status": "wip", "title": "Entity / item / tile-entity conversion", "note": "paired chests, sign faces, actor fields, item components and world settings. Check reported losses" },
+        { "status": "done", "title": "World Pruner", "note": "all layer types + non-destructive workspace copy + preview" },
+        { "status": "done", "title": "Map rendering — Chunk Locator (2D LOD)", "note": "region navigation, paginated players, optional cached UUID lookup, image export and incremental offline web maps" },
+        { "status": "done", "title": "Isometric map view", "note": "world-anchored streamed tiles, smooth pan, off-screen despawn + near-edge prefetch" },
+        { "status": "done", "title": "3D terrain view", "note": "wgpu off-screen instanced columns + CPU voxel fallback" },
+        { "status": "done", "title": "Resource packs & textures", "note": "textures from the installed game + add-on packs (world/game/imported); Marketplace add-ons excluded" },
+        { "status": "done", "title": "UI art & icons", "note": "15 palettes, pixel landscapes and icons for all 12 NBT payload types" },
+        { "status": "done", "title": "Lua extensions", "note": "tool tabs, NBT actions, block_counts, streaming region reads, entities, biomes and height" },
+        { "status": "done", "title": "Native (Rust) plugins", "note": "omt-plugin SDK, C-ABI + JSON + SNBT boundary, omt-nativehost loader, Install plugin; shares the Lua host API" },
+        { "status": "done", "title": "GUI shell / theme / library", "note": "optional custom title bar, workspace tabs, TOML preferences, local diagnostic log and opt-in Discord tool name" },
+        { "status": "alpha", "title": "World Editor", "note": "omt edit previews, nine building shapes, GUI undo/redo, sparse structures, biome and entity tools. Fluid layers and inventory transfer are limited" },
+        { "status": "done", "title": "Java 26.3 fixtures", "note": "heightmap order and packing verified, 3,608 full chunks converted each way through Bedrock" },
+        { "status": "done", "title": "Extension catalog", "note": "omt extensions --json and --export, CATALOG.md and staged Lua installs" },
+        { "status": "alpha", "title": "Nintendo 3DS and Wii U saves", "note": "read-only metadata and chunk index coverage in the GUI, inspect and chunks. Synthetic samples only" }
+      ]
+    },
+    {
+      "name": "Up next",
+      "items": [
+        { "status": "wip", "title": "Conversion acceptance", "note": "widen remaining actor, item and block entity rules and verify populated Nether and End fixtures in the game" },
+        { "status": "wip", "title": "Package acceptance", "note": "test on native Windows and macOS, sign and notarize release bundles where applicable" },
+        { "status": "wip", "title": "World Editor fidelity", "note": "validate collision-dependent heightmaps, container contents, secondary layers and larger edits" },
+        { "status": "next", "title": "Console fixture checks", "note": "validate additional 3DS and Wii U index variants against exported saves" },
+        { "status": "next", "title": "Service integration checks", "note": "verify optional name lookup and Discord presence with consenting live clients" }
+      ]
+    },
+    {
+      "name": "Out of scope / decided against",
+      "items": [
+        { "status": "dropped", "title": "Marketplace / encrypted-world & add-on decryption", "note": "ObsidianBE/ToolCoin port — declined as DRM circumvention; stays out" },
+        { "status": "dropped", "title": "Universal cross-OS WASM plugin format", "note": "researched (wasmi builds) but dropped by decision; native .so/.dll/.dylib is the plugin path" }
+      ]
+    }
+  ]
+}

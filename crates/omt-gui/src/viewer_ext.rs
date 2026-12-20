@@ -153,6 +153,15 @@ impl ViewerState {
 
     fn hl_reset(&mut self) {
         self.ext.hl_key = None;
+        self.ext.hl.hits = Arc::default();
+        self.ext.hl.chunks = 0;
+    }
+
+    pub(crate) fn clear_dimension(&mut self) {
+        self.hl_reset();
+        self.ext.inspect=Inspect {click_select:self.ext.inspect.click_select,..Default::default()};
+        self.ext.blocks.clear();
+        self.ext.biomes.clear();
     }
 
     pub fn update_ext(&mut self, sess: &WorldSession, m: ExtMsg) -> Task<ViewerMsg> {
@@ -183,10 +192,13 @@ impl ViewerState {
                 Task::none()
             }
             ExtMsg::Hl(HlMsg::Done(stamp, hits, n)) => {
-                if self.ext.hl_key.is_some_and(|k| k.0 == stamp) {
+                // One scan at a time. Even a discarded result releases the
+                // worker slot so a changed filter can schedule its replacement.
+                self.ext.hl.busy = false;
+                if self.ext.hl_key.is_some_and(|k| k.0 == stamp && k.1 == self.ctl.dim) {
                     self.ext.hl.hits = hits;
                     self.ext.hl.chunks = n;
-                    self.ext.hl.busy = false;
+
                 }
                 Task::none()
             }
@@ -217,23 +229,43 @@ impl ViewerState {
                 self.ext.lists.selected = Some(i);
                 self.ext.lists.name_draft = self.ext.players.get(i).and_then(|p| p.name.clone()).unwrap_or_default();
             }
+            ListMsg::PlayerPage(page) => self.ext.lists.player_page=page,
+            ListMsg::Lookup => {
+                if self.bedrock || self.ext.lists.looking_up {return Task::none();}
+                let Some(p) = self.ext.lists.selected.and_then(|i| self.ext.players.get(i)) else {return Task::none()};
+                let id=p.id.clone();
+                let draft=self.ext.lists.name_draft.clone();
+                self.ext.lists.looking_up=true;
+                return Task::perform(blocking(move || {
+                    let name=crate::mojang::lookup(&id);
+                    (id,draft,name)
+                }), |(id,draft,name)|ext(ExtMsg::List(ListMsg::Resolved(id,draft,name))));
+            }
+            ListMsg::Resolved(id,draft,result) => {
+                self.ext.lists.looking_up=false;
+                if self.ext.lists.selected.and_then(|i| self.ext.players.get(i)).is_some_and(|p|p.id==id)
+                    && self.ext.lists.name_draft==draft {
+                    match result {
+                        Ok(name)=>{ self.ext.lists.name_draft=name; self.status="Name found. Choose Save to keep it.".into(); }
+                        Err(e)=> self.status=e,
+                    }
+                }
+            }
             ListMsg::NameDraft(s) => self.ext.lists.name_draft = s,
             ListMsg::SaveName => {
                 let Some(p) = self.ext.lists.selected.and_then(|i| self.ext.players.get(i)).cloned() else { return Task::none() };
                 let name = self.ext.lists.name_draft.trim().to_string();
-                if name.is_empty() {
-                    self.ext.names.remove(&p.id);
-                } else {
-                    self.ext.names.insert(p.id.clone(), name.clone());
-                }
-                if let Err(e) = save_names(&self.ext.names) {
+                let mut names=load_names();
+                if name.is_empty() { names.remove(&p.id); } else { names.insert(p.id.clone(),name.clone()); }
+                if let Err(e) = save_names(&names) {
                     self.status = format!("could not save player names: {e}");
+                    return Task::none();
                 }
-                let mut players = (*self.ext.players).clone();
-                if let Some(q) = players.iter_mut().find(|q| q.id == p.id) {
+                self.ext.names=names;
+                if let Some(q) = Arc::make_mut(&mut self.ext.players).iter_mut().find(|q| q.id == p.id) {
                     q.name = (!name.is_empty()).then_some(name);
                 }
-                self.ext.players = Arc::new(players);
+                self.status = "Saved player names".into();
             }
             ListMsg::GoTo(dim, x, z) => return self.goto_dim(sess, dim, x, z),
             ListMsg::Copy(s) => {
@@ -264,8 +296,23 @@ impl ViewerState {
             InspectMsg::ClickSelect(v) => st.click_select = v,
             InspectMsg::X(s) => st.text.0 = s,
             InspectMsg::Z(s) => st.text.1 = s,
+            InspectMsg::Region => {
+                if let (Ok(x), Ok(z)) = (st.text.0.trim().parse::<i32>(), st.text.1.trim().parse::<i32>())
+                    && x.unsigned_abs() <= 58594 && z.unsigned_abs() <= 58594 {
+                    let (cx,cz) = (x*32,z*32);
+                    self.ctl.camera.cx = f64::from(cx*16+256);
+                    self.ctl.camera.cz = f64::from(cz*16+256);
+                    let t = self.select_chunk(store,cx+16,cz+16);
+                    return Task::batch([t,self.ctl.refill(store).map(ViewerMsg::Tiles)]);
+                }
+                self.status = "Enter valid region X and Z coordinates".into();
+            }
             InspectMsg::Locate => {
                 if let (Ok(x), Ok(z)) = (st.text.0.trim().parse::<i32>(), st.text.1.trim().parse::<i32>()) {
+                    if x.unsigned_abs()>1_875_000 || z.unsigned_abs()>1_875_000 {
+                        self.status = "Chunk outside the Minecraft coordinate range".into();
+                        return Task::none();
+                    }
                     self.ctl.camera.cx = x as f64 * 16.0 + 8.0;
                     self.ctl.camera.cz = z as f64 * 16.0 + 8.0;
                     let t = self.select_chunk(store, x, z);
@@ -275,7 +322,7 @@ impl ViewerState {
             }
             InspectMsg::Select(x, z) => return self.select_chunk(store, x, z),
             InspectMsg::Report(r) => {
-                if st.selected == Some((r.cx, r.cz)) {
+                if r.dim == self.ctl.dim && st.selected == Some((r.cx, r.cz)) {
                     st.report = Some(r);
                     st.busy = false;
                 }
@@ -294,7 +341,8 @@ impl ViewerState {
         let st = &mut self.ext.inspect;
         st.selected = Some((x, z));
         st.text = (x.to_string(), z.to_string());
-        st.busy = true;
+        st.report = None;
+        st.busy = store.is_some();
         let Some(store) = store.cloned() else { return Task::none() };
         let dim = self.ctl.dim;
         Task::perform(blocking(move || crate::viewer_inspect::report(&store, dim, x, z)), |r| ext(ExtMsg::Inspect(InspectMsg::Report(Arc::new(r)))))
@@ -361,7 +409,7 @@ impl ViewerState {
             ExportMsg::WebGrid(v) => st.web_grid = v,
             ExportMsg::WebPlayers(v) => st.web_players = v,
             ExportMsg::WebStart => {
-                if let Err(e) = crate::viewer_export::resolve(st, &self.ctl) {
+                if let Err(e) = crate::viewer_export::resolve_bounds(st, &self.ctl, true) {
                     st.status = e;
                     return Task::none();
                 }
@@ -405,7 +453,7 @@ impl ViewerState {
         }
         let (x0, z0, x1, z1) = self.ctl.camera.visible_blocks(self.ctl.view);
         let r = ((x0 / 16.0).floor() as i32, (z0 / 16.0).floor() as i32, (x1 / 16.0).ceil() as i32, (z1 / 16.0).ceil() as i32);
-        let n = (r.2 - r.0 + 1) as i64 * (r.3 - r.1 + 1) as i64;
+        let n = (i64::from(r.2)-i64::from(r.0)+1).saturating_mul(i64::from(r.3)-i64::from(r.1)+1);
         let stamp = {
             let mut h = omt_render::source::Fnv::new();
             h.bytes(format!("{:?}{}", active.iter().map(|(_, q)| q).collect::<Vec<_>>(), self.ext.rules_id).as_bytes());
@@ -431,13 +479,17 @@ impl ViewerState {
         let (dim, threads) = (self.ctl.dim, crate::mapconfig::config().threads as usize);
         Task::perform(
             blocking(move || {
-                let read = crate::chunkread::read_chunks(&store, dim, &chunks, threads);
+                let mut count=0;
                 let pal = omt_render::Palette::embedded();
                 let mut hits = Vec::new();
-                for c in &read {
-                    omt_render::finder::scan_chunk(c, pal, &queries, &mut hits);
+                for batch in chunks.chunks(64) {
+                    let read=crate::chunkread::read_chunks(&store,dim,batch,threads);
+                    count+=read.len();
+                    for c in &read {
+                        omt_render::finder::scan_chunk(c, pal, &queries, &mut hits);
+                    }
                 }
-                (Arc::new(hits), read.len())
+                (Arc::new(hits), count)
             }),
             move |(h, n)| ext(ExtMsg::Hl(HlMsg::Done(stamp, h, n))),
         )
@@ -494,7 +546,7 @@ impl ViewerState {
         Some(match tab {
             PanelTab::Info => crate::viewer_info::info_tab(self.ext.info.as_deref(), self.ext.size, self.ctl.map.as_ref().map(|m| m.chunk_total()), ext(ExtMsg::OpenFolder)),
             PanelTab::Inspect => crate::viewer_inspect::tab(&self.ext.inspect, |m| ext(ExtMsg::Inspect(m))),
-            PanelTab::Players => crate::viewer_info::players_tab(&self.ext.players, &self.ext.lists, list),
+            PanelTab::Players => crate::viewer_info::players_tab(&self.ext.players, !self.bedrock, &self.ext.lists, list),
             PanelTab::Biomes => crate::viewer_info::legend_tab(Lists::Biomes, &self.ext.biomes, &self.ext.lists, list),
             PanelTab::Blocks => crate::viewer_info::legend_tab(Lists::Blocks, &self.ext.blocks, &self.ext.lists, list),
             PanelTab::Entities => crate::viewer_info::entities_tab(&self.entities, self.ctl.dim, self.prefs.entities, &self.ext.lists, list),
@@ -594,7 +646,7 @@ impl ViewerState {
     /// The web export job for the current form (area from the image form).
     fn web_job(&mut self) -> Option<crate::viewer_web::WebJob> {
         let st = &self.ext.export;
-        let job = match crate::viewer_export::resolve(st, &self.ctl) {
+        let job = match crate::viewer_export::resolve_bounds(st, &self.ctl, true) {
             Ok(j) => j,
             Err(e) => {
                 self.ext.export.status = e;
@@ -602,7 +654,15 @@ impl ViewerState {
             }
         };
         let chunks = (job.x0.div_euclid(16) as i32, job.z0.div_euclid(16) as i32, (job.x1 - 1).div_euclid(16) as i32, (job.z1 - 1).div_euclid(16) as i32);
-        let max_detail = st.web_detail.min(omt_render::MAX_LEVEL);
+        // Keep at least one wholly selected sample per axis, including
+        // narrow crops that straddle the origin.
+        let mut max_detail = st.web_detail.min(omt_render::MAX_LEVEL);
+        while max_detail > 0 {
+            let step = 1_i64 << max_detail;
+            let fits = |lo:i64, hi:i64| -(-lo).div_euclid(step) < hi.div_euclid(step);
+            if fits(job.x0, job.x1) && fits(job.z0, job.z1) { break; }
+            max_detail -= 1;
+        }
         let min_detail = crate::viewer_web::auto_min_detail(chunks).max(max_detail);
         let mut markers = Vec::new();
         if self.ctl.dim == 0
@@ -618,7 +678,7 @@ impl ViewerState {
             markers.extend(self.ext.players.iter().filter(|p| p.dim == self.ctl.dim).map(|p| (p.label(), p.x, p.z, "player")));
         }
         let title = self.ext.info.as_ref().and_then(|i| i.facts.first().map(|f| f.1.clone())).unwrap_or_else(|| "Minecraft map".into());
-        Some(crate::viewer_web::WebJob { chunks, max_detail, min_detail, changed_only: st.web_changed_only, grid: st.web_grid, markers, title })
+        Some(crate::viewer_web::WebJob { chunks, bounds:[job.x0,job.z0,job.x1,job.z1], max_detail, min_detail, changed_only: st.web_changed_only, grid: st.web_grid, markers, title })
     }
 
     /// The web map export form (Export tab).
@@ -636,7 +696,7 @@ impl ViewerState {
             switch("Include players", st.web_players, move |v| on(ExportMsg::WebPlayers(v))),
             switch("Grid on by default", st.web_grid, move |v| on(ExportMsg::WebGrid(v))),
             action("Export web map…", st.busy.is_none().then(|| on(ExportMsg::WebStart))),
-            note("Writes index.html + a tile pyramid for the image export's area; open it in any browser or host it on a web server."),
+            note("Choose an empty folder or a previous OMT export. Updating replaces its map and removes old tiles."),
         ]
         .spacing(8)
         .into()

@@ -72,7 +72,11 @@ pub fn read_prefix_with_hints(buf: &[u8], order: ByteOrder) -> Result<(Nbt, usiz
 /// `hints` (captured by [`read_prefix_with_hints`]). Paths not in `hints`
 /// encode as type `0` (undefined) — semantically valid, just not byte-identical.
 pub fn write_with_list_hints(nbt: &Nbt, order: ByteOrder, hints: &ListHints) -> Result<Vec<u8>> {
-    validate::payload(&nbt.tag, order)?;
+    let len = string::encoded_len(&nbt.name, order);
+    if len > u16::MAX as usize {
+        return Err(Error::StringTooLong(len));
+    }
+    validate::payload(&nbt.tag, order, 1)?;
     let mut out = Vec::with_capacity(256);
     out.push(nbt.tag.id());
     write::push_string(&mut out, &nbt.name, order);
@@ -96,7 +100,10 @@ pub(crate) const MAX_DEPTH: u16 = 512;
 mod validate {
     use super::{string, Error, Result, Tag};
 
-    pub(super) fn payload(tag: &Tag, order: super::ByteOrder) -> Result<()> {
+    pub(super) fn payload(tag: &Tag, order: super::ByteOrder, depth: u16) -> Result<()> {
+        if depth > super::MAX_DEPTH {
+            return Err(Error::DepthLimitExceeded(super::MAX_DEPTH));
+        }
         match tag {
             Tag::String(v) => {
                 if string::encoded_len(v, order) > u16::MAX as usize {
@@ -114,7 +121,7 @@ mod validate {
                     }
                 }
                 for item in items {
-                    payload(item, order)?;
+                    payload(item, order, depth + 1)?;
                 }
                 Ok(())
             }
@@ -123,7 +130,7 @@ mod validate {
                     if string::encoded_len(name, order) > u16::MAX as usize {
                         return Err(Error::StringTooLong(string::encoded_len(name, order)));
                     }
-                    payload(child, order)?;
+                    payload(child, order, depth + 1)?;
                 }
                 Ok(())
             }

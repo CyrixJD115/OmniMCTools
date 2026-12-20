@@ -116,10 +116,9 @@ impl omt_extensions::runtime::WorldWriter for EditWriter {
     }
 
     fn fill(&self, dim: u8, a: [i32; 3], b: [i32; 3], block: &str, replace: Option<&str>) -> Result<u64, String> {
-        let m = omt_edit::Matcher::parse(block);
-        let to = omt_edit::Block { state: omt_world::BlockState { name: m.name, properties: m.props }, bedrock_raw: None };
+        let to = omt_edit::Block::parse(block).map_err(|e| e.to_string())?;
         let op = match replace {
-            Some(r) => omt_edit::Op::Replace { from: omt_edit::Matcher::parse(r), to },
+            Some(r) => omt_edit::Op::Replace { from: omt_edit::Matcher::try_parse(r).map_err(|e| e.to_string())?, to },
             None => omt_edit::Op::Fill { to, only_air: false },
         };
         omt_edit::apply(&self.0, dim, omt_edit::Sel::new(a, b), &op, &|| false).map(|(r, _)| r.changed).map_err(|e| e.to_string())
@@ -225,7 +224,7 @@ impl OmniMCTools {
             }
             let events = self.debug_event_tasks(uid);
             if !events.is_empty()
-                && let Some(i) = self.docs.iter().position(|d| d.uid == tab)
+                && let Some(i) = self.docs.iter().position(|d| d.editor_uid() == Some(tab))
             {
                 // Debug replay: show the editor so the applied edit is visible.
                 opened.push(Task::done(Message::Nav(Page::Doc(i))));
@@ -284,7 +283,7 @@ impl OmniMCTools {
 
     /// Every NBT editor tab (standalone files and NBT Editor sessions).
     fn editor_tabs(&mut self) -> Vec<&mut crate::editor::EditorTab> {
-        let mut out: Vec<&mut crate::editor::EditorTab> = self.docs.iter_mut().collect();
+        let mut out: Vec<&mut crate::editor::EditorTab> = self.docs.iter_mut().filter_map(crate::standalone::StandaloneTab::editor_mut).collect();
         for s in &mut self.sessions {
             if let crate::Ui::Nbt(n) = &mut s.ui {
                 out.extend(n.docs_mut().iter_mut());

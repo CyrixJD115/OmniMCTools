@@ -16,6 +16,7 @@
 pub mod api;
 pub mod items;
 mod legacy_items;
+mod scan;
 pub mod runtime;
 pub mod builtin;
 pub mod ops;

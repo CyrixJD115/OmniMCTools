@@ -56,12 +56,18 @@ pub fn java_chunk_to_bedrock(
             &mut report,
             ChunkEra::Modern,
             java.status.as_deref(),
-            0,
+            java.entities.len(),
             java.block_entities.len(),
         );
         return Ok(ChunkConversion::SkippedProto { report });
     }
 
+    if java.x.checked_mul(16).is_none() || java.z.checked_mul(16).is_none() {
+        return Err(crate::error::ConvertError::BadField {
+            field: "xPos/zPos",
+            detail: "chunk outside representable block coordinates".into(),
+        });
+    }
     let mut records: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
 
     // Subchunks: map palette, permute YZX → XZY, skip all-air sections.
@@ -178,21 +184,30 @@ fn subchunk_for(
         .collect();
     let bits = bedrock_bits(mapped.len());
     let storage = SubchunkStorage {
+        raw_entries: Some(mapped.iter().map(|s| crate::layers::entry(s, rules.block_palette_version)).collect()),
         palette: mapped,
-        raw_entries: None,
-        indices: Some(packing::permute_yzx_to_xzy(&indices)),
+        indices: (bits != 0).then(|| packing::permute_yzx_to_xzy(&indices)),
         bits,
     };
-    Ok(Subchunk { version: 9, y, storages: vec![storage] })
+    let mut storages = vec![storage];
+    if let Some(water) = crate::layers::water_layer(section, rules.block_palette_version) {
+        storages.push(water);
+    }
+    Ok(Subchunk { version: 9, y, storages })
 }
 
-/// Bedrock bits-per-index for a palette of `len` entries (ceil log₂; 0 when
-/// the palette is a single entry).
+/// Only widths supported by the Bedrock packed storage codecs.
 fn bedrock_bits(len: usize) -> u8 {
-    if len <= 1 {
-        0
-    } else {
-        (usize::BITS - (len - 1).leading_zeros()) as u8
+    match len {
+        0..=1 => 0,
+        2 => 1,
+        3..=4 => 2,
+        5..=8 => 3,
+        9..=16 => 4,
+        17..=32 => 5,
+        33..=64 => 6,
+        65..=256 => 8,
+        _ => 16,
     }
 }
 
@@ -204,7 +219,7 @@ fn data3d_for(java: &JavaChunk, rules: &RegistryRules, report: &mut ConversionRe
     let mut subchunks: Vec<BedrockBiomeSlot> = Vec::with_capacity(slots);
     let mut below_is_known = false;
     for slot in 0..slots {
-        let y = slot as i8 - 4;
+        let y = (slot as i32 - 4) as i8;
         let biomes = java.sections.get(&y).and_then(|s| s.biomes.as_ref());
         match biomes {
             Some(jb) => {
@@ -331,7 +346,10 @@ pub fn le_root(tag: &Tag) -> Result<Vec<u8>, crate::error::ConvertError> {
 
 /// Java block at absolute coordinates inside this chunk (YZX sections).
 fn java_block_at(java: &JavaChunk, x: i32, y: i32, z: i32) -> Option<&BlockState> {
-    let sec = java.sections.get(&(y.div_euclid(16) as i8))?;
+    if x.div_euclid(16) != java.x || z.div_euclid(16) != java.z {
+        return None;
+    }
+    let sec = java.sections.get(&i8::try_from(y.div_euclid(16)).ok()?)?;
     let i = (y.rem_euclid(16) as usize) * 256 + (z.rem_euclid(16) as usize) * 16 + x.rem_euclid(16) as usize;
     sec.palette.get(*sec.indices.get(i)? as usize)
 }
@@ -350,6 +368,12 @@ fn java_tiles_to_bedrock(java: &JavaChunk, rules: &RegistryRules, report: &mut C
                 && let Tag::Compound(c) = &mut tile
             {
                 c.extend(crate::block_entities::bedrock_skull_fields(&block.name, block.get("rotation")));
+            }
+            if tile.get("id").and_then(Tag::as_str) == Some("Chest")
+                && let Some((x, y, z)) = crate::block_entities::xyz(&tile)
+                && let Some(block) = java_block_at(java, x, y, z)
+            {
+                crate::chest::write_pair(&mut tile, block, x, z, ctx.report);
             }
             tiles.push(tile);
         }

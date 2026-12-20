@@ -5,6 +5,7 @@
 //! (Y −64..319), so no height shifting exists anywhere in the tool.
 
 pub mod chunkset;
+pub mod console;
 pub mod detect;
 pub mod legacy;
 pub mod sysmem;
@@ -148,6 +149,7 @@ pub struct BiomeCells {
 impl BiomeCells {
     /// Biome name at in-section block coordinates (0..16 each).
     pub fn at(&self, x: usize, y: usize, z: usize) -> Option<&str> {
+        if x >= 16 || y >= 16 || z >= 16 { return None; }
         let idx = (y / 4) * 16 + (z / 4) * 4 + x / 4;
         let p = *self.cells.get(idx).unwrap_or(&0);
         self.palette.get(p as usize).map(String::as_str)
@@ -189,7 +191,8 @@ impl Chunk {
 
     /// Block at world-space Y (any value in −64..=319 for current worlds).
     pub fn block_at(&self, local_x: usize, y: i32, local_z: usize) -> Option<&BlockState> {
-        let slice_y = y.div_euclid(16) as i8;
+        if local_x >= 16 || local_z >= 16 { return None; }
+        let slice_y = i8::try_from(y.div_euclid(16)).ok()?;
         let slice = self.slices.get(&slice_y)?;
         let in_y = y.rem_euclid(16) as usize;
         // YZX: index = y*256 + z*16 + x
@@ -211,6 +214,9 @@ mod tests {
             Slice { palette: vec![BlockState::air(), stone.clone()], indices: vec![0; 4096] },
         );
         assert_eq!(chunk.block_at(0, -64, 0), Some(&BlockState::air()));
+        assert_eq!(chunk.block_at(16, -64, 0), None);
+        assert_eq!(chunk.block_at(0, -64 + 4096, 0), None);
+        assert_eq!(chunk.block_at(0, -64, usize::MAX), None);
         let s = chunk.slices.get(&-4).unwrap();
         let mut indices = [0u16; 4096];
         indices[15 * 256 + 15 * 16 + 15] = 1; // top-most block of the slice

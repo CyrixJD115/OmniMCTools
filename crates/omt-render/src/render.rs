@@ -133,14 +133,15 @@ fn tinted(color: BlockColor, biome: BiomeColors, enabled: bool) -> [u8; 4] {
 
 /// Biome name at a block of the chunk (both editions).
 pub fn biome_at<'p>(chunk: &'p Chunk, palette: &'p Palette, lx: usize, y: i32, lz: usize) -> Option<&'p str> {
-    let sy = y.div_euclid(16) as i8;
+    if lx >= 16 || lz >= 16 { return None; }
+    let sy = i8::try_from(y.div_euclid(16)).ok()?;
     let iy = y.rem_euclid(16) as usize;
     if let Some(cells) = chunk.java_biomes.get(&sy) {
         return cells.at(lx, iy, lz);
     }
     let slots = chunk.bedrock_biomes.as_ref()?;
     // Slot i covers Y i*16-64; NonExistent repeats the slot below.
-    let mut slot = ((y + 64).div_euclid(16)).clamp(0, slots.len() as i32 - 1) as usize;
+    let mut slot = ((i32::from(sy) + 4).max(0) as usize).min(slots.len().saturating_sub(1));
     loop {
         match slots.get(slot)? {
             BedrockBiomeSlot::Storage { palette: ids, indices, .. } => {
@@ -168,7 +169,7 @@ enum BiomeKey {
 }
 
 fn biome_key(chunk: &Chunk, lx: usize, y: i32, lz: usize) -> BiomeKey {
-    let sy = y.div_euclid(16) as i8;
+    let Ok(sy) = i8::try_from(y.div_euclid(16)) else { return BiomeKey::Default };
     let iy = y.rem_euclid(16) as usize;
     if let Some(cells) = chunk.java_biomes.get(&sy) {
         // Java biome cells are 4×4×4.
@@ -177,7 +178,7 @@ fn biome_key(chunk: &Chunk, lx: usize, y: i32, lz: usize) -> BiomeKey {
         return BiomeKey::Java(sy, cells.cells.get(i).copied().unwrap_or(0));
     }
     let Some(slots) = chunk.bedrock_biomes.as_ref() else { return BiomeKey::Default };
-    let mut slot = ((y + 64).div_euclid(16)).clamp(0, slots.len() as i32 - 1) as usize;
+    let mut slot = ((i32::from(sy) + 4).max(0) as usize).min(slots.len().saturating_sub(1));
     loop {
         match slots.get(slot) {
             Some(BedrockBiomeSlot::Storage { palette: ids, indices, .. }) => {
@@ -216,6 +217,7 @@ pub fn render_chunk(chunk: &Chunk, palette: &Palette, opts: &RenderOptions) -> C
         return ChunkRender { x: chunk.x, z: chunk.z, rgba, heights, surface, biome: [NO_SURFACE; 256], names };
     };
     let start = opts.max_y.map_or(top, |m| m.min(top));
+    let floor = opts.min_y.max(chunk.slices.keys().next().copied().map_or(top, |sy| i32::from(sy) * 16));
     let rules = crate::rules::get(opts.rules);
     let water_vis = rules.water_visibility as u32;
     // Per-slice color caches (palette index → color), built lazily, plus
@@ -234,7 +236,7 @@ pub fn render_chunk(chunk: &Chunk, palette: &Palette, opts: &RenderOptions) -> C
             // approach, 1 = inside rock, 2 = in the cave air (render from
             // the next solid block down).
             let mut phase = if opts.cave { 0u8 } else { 2 };
-            while y >= opts.min_y && acc_a < 0.985 {
+            while y >= floor && acc_a < 0.985 {
                 let sy = y.div_euclid(16) as i8;
                 let Some(slice) = chunk.slices.get(&sy) else {
                     // Missing section = all air: skip to the one below
@@ -395,6 +397,24 @@ mod tests {
         }
         chunk.slices.insert(0, Slice { palette, indices });
         chunk
+    }
+
+    #[test]
+    fn empty_or_out_of_range_biomes_have_no_color_override() {
+        let p = Palette::embedded();
+        let c = Chunk { bedrock_biomes: Some(Vec::new()), ..Default::default() };
+        assert!(biome_at(&c, p, 0, 32, 0).is_none());
+        assert!(biome_at(&c, p, 0, i32::MAX, 0).is_none());
+        assert!(biome_at(&c, p, usize::MAX, 0, 0).is_none());
+        assert!(matches!(biome_key(&c, 0, 0, 0), BiomeKey::Default));
+    }
+
+    #[test]
+    fn extreme_slicer_bounds_cannot_wrap_back_into_the_column() {
+        let c = chunk_with(&[]);
+        let opts = RenderOptions { min_y: i32::MIN, max_y: Some(i32::MIN), ..Default::default() };
+        let r = render_chunk(&c, Palette::embedded(), &opts);
+        assert!(r.surface_name(0).is_none());
     }
 
     #[test]

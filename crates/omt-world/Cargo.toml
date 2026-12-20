@@ -11,6 +11,8 @@ omt-nbt.workspace = true
 omt-versions.workspace = true
 thiserror.workspace = true
 zip.workspace = true
+tempfile = "3"
+fs2 = "0.4"
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 sysinfo = { version = "0.37", default-features = false, features = ["system"] }

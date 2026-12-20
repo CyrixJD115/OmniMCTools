@@ -76,6 +76,36 @@ impl JavaChunk {
     }
 }
 
+// The general-purpose reader can pad damaged arrays with zeroes for a
+// preview. Persisting that preview would silently replace terrain, so the
+// conversion path checks both the word count and every decoded index.
+fn checked_indices(
+    source: &Tag,
+    field: &'static str,
+    palette_len: usize,
+    count: usize,
+    bits: u32,
+) -> Result<Vec<u16>> {
+    let invalid = |detail| ConvertError::BadField { field, detail };
+    if !(1..=count).contains(&palette_len) {
+        return Err(invalid(format!("invalid palette size {palette_len} for {count} cells")));
+    }
+    let packed = match source.get("data") {
+        Some(Tag::LongArray(longs)) => longs,
+        None if bits == 0 => return Ok(vec![0; count]),
+        _ => return Err(invalid("missing or non-long data array".into())),
+    };
+    let expected = if bits == 0 { 0 } else { count.div_ceil(64 / bits as usize) };
+    if packed.len() != expected {
+        return Err(invalid(format!("expected {expected} longs, got {}", packed.len())));
+    }
+    let indices = packing::unpack_java_packed(packed, count, bits);
+    if let Some(index) = indices.iter().find(|&&i| i as usize >= palette_len) {
+        return Err(invalid(format!("index {index} outside {palette_len}-entry palette")));
+    }
+    Ok(indices)
+}
+
 /// Parse a modern-era Java chunk root.
 pub fn parse_java_chunk(nbt: &Nbt) -> Result<JavaChunk> {
     let root = &nbt.tag;
@@ -95,8 +125,12 @@ pub fn parse_java_chunk(nbt: &Nbt) -> Result<JavaChunk> {
     };
     if let Some(Tag::List(sections)) = root.get("sections") {
         for section in sections {
-            let Some(y) = section.get("Y").and_then(Tag::as_i64) else { continue };
             let Some(bs) = section.get("block_states") else { continue };
+            let y = section.get("Y").and_then(Tag::as_i64).and_then(|i| i8::try_from(i).ok())
+                .ok_or_else(|| ConvertError::BadField { field: "sections.Y", detail: "missing or invalid Y slot".into() })?;
+            if chunk.sections.contains_key(&y) {
+                return Err(ConvertError::BadField { field: "sections.Y", detail: format!("duplicate Y slot {y}") });
+            }
             let mut palette = Vec::new();
             if let Some(Tag::List(entries)) = bs.get("palette") {
                 for entry in entries {
@@ -111,31 +145,19 @@ pub fn parse_java_chunk(nbt: &Nbt) -> Result<JavaChunk> {
                     )?);
                 }
             }
-            let indices = match bs.get("data") {
-                Some(Tag::LongArray(packed)) => {
-                    packing::unpack_java_indices(packed, palette.len())
-                }
-                _ => vec![0u16; 4096], // palette ≤ 1 ⇒ no data field
-            };
-            let biomes = section.get("biomes").and_then(|bi| {
-                let bpalette: Vec<String> = match bi.get("palette") {
-                    Some(Tag::List(entries)) => {
-                        entries.iter().filter_map(|e| e.as_str().map(str::to_owned)).collect()
-                    }
-                    _ => Vec::new(),
-                };
-                let cells = match bi.get("data") {
-                    Some(Tag::LongArray(packed)) => {
-                        packing::unpack_java_biome_cells(packed, bpalette.len())
-                    }
-                    _ => vec![0u16; 64],
-                };
-                (!bpalette.is_empty()).then_some(JavaBiomes { palette: bpalette, cells })
-            });
-            chunk.sections.insert(
-                y as i8,
-                JavaSection { y: y as i8, palette, indices, biomes },
-            );
+            let indices = checked_indices(
+                bs, "block_states", palette.len(), 4096, packing::java_block_bits(palette.len()),
+            )?;
+            let biomes = if let Some(bi) = section.get("biomes") {
+                let palette = bi.get("palette").and_then(Tag::as_list)
+                    .and_then(|entries| entries.iter().map(|e| e.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>())
+                    .ok_or_else(|| ConvertError::BadField { field: "biomes.palette", detail: "expected a list of biome names".into() })?;
+                let cells = checked_indices(
+                    bi, "biomes", palette.len(), 64, packing::java_biome_bits(palette.len()),
+                )?;
+                Some(JavaBiomes { palette, cells })
+            } else { None };
+            chunk.sections.insert(y, JavaSection { y, palette, indices, biomes });
         }
     }
     if let Some(Tag::Compound(hms)) = root.get("Heightmaps") {
@@ -252,6 +274,20 @@ mod tests {
         assert_eq!(hm[0], 100);
         assert_eq!(chunk.block_entities.len(), 1);
         assert_eq!(chunk.max_slot(), -3);
+    }
+
+    #[test]
+    fn rejects_missing_truncated_and_out_of_palette_data() {
+        for bad in [None, Some(vec![0; 255]), Some(vec![2; 256])] {
+            let mut nbt = sample_chunk();
+            let Some(Tag::List(sections)) = nbt.tag.get_mut("sections") else { unreachable!() };
+            let bs = sections[1].get_mut("block_states").unwrap();
+            bs.remove("data");
+            if let Some(data) = bad {
+                bs.insert("data", Tag::LongArray(data));
+            }
+            assert!(matches!(parse_java_chunk(&nbt), Err(ConvertError::BadField { field: "block_states", .. })));
+        }
     }
 
     #[test]

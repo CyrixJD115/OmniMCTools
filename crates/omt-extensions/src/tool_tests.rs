@@ -3,6 +3,7 @@
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::AtomicUsize;
 
 use omt_nbt::Tag;
 use omt_world::{Chunk, Edition, WorldNode, WorldResult, WorldStore};
@@ -11,10 +12,11 @@ use super::*;
 use crate::runtime::WorldHandle;
 
 /// Chunks + the last block a fill asked for.
-struct Mock(Mutex<Vec<Chunk>>, Mutex<Option<String>>);
+struct Mock(Mutex<Vec<Chunk>>, Mutex<Option<String>>, AtomicUsize);
 
 impl WorldStore for Mock {
     fn read_chunk(&self, dim: u8, x: i32, z: i32) -> WorldResult<Option<Chunk>> {
+        self.2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(self.0.lock().unwrap().iter().find(|c| (c.dim, c.x, c.z) == (dim, x, z)).cloned())
     }
     fn write_chunk(&self, dim: u8, x: i32, z: i32, chunk: &Chunk) -> WorldResult<()> {
@@ -117,7 +119,7 @@ fn setup(tag: &str) -> (std::path::PathBuf, WorldHandle, Arc<Mock>) {
     std::fs::create_dir_all(root.join("demo")).unwrap();
     std::fs::write(root.join("demo/main.lua"), MAIN).unwrap();
     let chunk = Chunk { x: 1, z: -1, dim: 0, block_entities: vec![chest()], ..Default::default() };
-    let mock = Arc::new(Mock(Mutex::new(vec![chunk]), Mutex::new(None)));
+    let mock = Arc::new(Mock(Mutex::new(vec![chunk]), Mutex::new(None), AtomicUsize::new(0)));
     let writer: Arc<dyn crate::runtime::WorldWriter> = Arc::new(MockWriter(mock.clone()));
     let h = WorldHandle { store: mock.clone(), edition: Edition::Bedrock, path: root.clone(), name: "Mock".into(), writable: true, writer: Some(writer) };
     (root, h, mock)
@@ -387,5 +389,111 @@ fn lua_biome_height_entities_and_util() {
     assert_eq!(children[0], UiNode::Text { text: "nil nil 0 Fire Aspect 3".into(), size: 13.0, color: None, bold: false, mono: false });
     assert!(matches!(&children[1], UiNode::Badge { text, .. } if text == "ok"));
     assert!(matches!(&children[2], UiNode::Number { id, .. } if id == "num"));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The two extension interfaces see the same clipped histogram, including
+/// blocks in negative chunks and below Y zero. State variants share an ID.
+#[test]
+fn block_counts_on_both_hosts() {
+    use crate::ops::{HostCtx, execute};
+    use omt_plugin_abi::{HostRequest, HostResponse};
+    use omt_world::{BlockState, Slice};
+
+    let (root, h, mock) = setup("counts");
+    let state = |axis: &str| BlockState {
+        name: "minecraft:oak_log".into(),
+        properties: vec![("axis".into(), axis.into())],
+    };
+    let palette = vec![
+        BlockState::air(), state("x"), state("y"),
+        BlockState { name: "minecraft:cave_air".into(), properties: Vec::new() },
+    ];
+    let mut indices = vec![0; 4096];
+    indices[4095] = 1; // (-1, -1, -1)
+    indices[4094] = 2; // (-2, -1, -1)
+    indices[4093] = 1; // excluded X
+    indices[4079] = 1; // excluded Z
+    indices[3839] = 2; // excluded Y
+    let mut left = Chunk { x: -1, z: -1, ..Default::default() };
+    left.slices.insert(-1, Slice { palette: palette.clone(), indices });
+    let mut right = Chunk { x: 0, z: -1, ..Default::default() };
+    let mut indices = vec![3; 4096];
+    indices[240] = 2; // (0, 0, -1)
+    right.slices.insert(0, Slice { palette, indices });
+    mock.0.lock().unwrap().extend([left, right]);
+
+    std::fs::write(root.join("demo/main.lua"), r#"
+    return { { type = EXTENSION_TYPE.TOOL, id = "scan",
+      init = function(self, ctx)
+        local w = ctx.world
+        local counts = w:block_counts(0, 0, 0, -1, -2, -1, -1)
+        assert(counts["minecraft:oak_log"] == 3)
+        assert(not counts["minecraft:air"] and not counts["minecraft:cave_air"])
+        for i = 1, 200 do
+          local id, props = w:block(0, -1, -1, -1)
+          assert(id == "minecraft:oak_log" and props.axis == "x")
+          assert(w:height(0, -1, -1) == -1)
+          assert(w:block(0, -1, 4095, -1) == nil)
+        end
+        assert(not pcall(function()
+          w:fill(0, -2147483648, -2147483648, -2147483648, 2147483647, 2147483647, 2147483647, "stone")
+        end))
+        local blocks = w:block_entities(0, 20, -5, 20, -5, function(be)
+          omt.notify(be.kind)
+          return true
+        end)
+        assert(#blocks == 1)
+      end,
+      view = function(self) return ui.text("done") end
+    } }
+    "#).unwrap();
+    let (_host, first) = ToolHost::start(ToolSpec {
+        root: root.clone(), ext: "demo".into(), tool: "scan".into(), world: Some(h.clone()),
+        ..Default::default()
+    });
+    let out = first.recv().unwrap();
+    assert!(out.error.is_none(), "{:?}", out.error);
+    assert_eq!(out.effects.notes, ["chest"]);
+    // Two chunks for block_counts, one for 600 point queries, one for the filter.
+    assert_eq!(mock.2.load(std::sync::atomic::Ordering::Relaxed), 4);
+
+    let mut ctx = HostCtx {
+        world: Some(h), opener: None, library: vec![], ext_dir: root.clone(),
+        shared: Default::default(), effects: Default::default(),
+    };
+    let request = HostRequest::BlockCounts { dim: 0, a: [0, 0, -1], b: [-2, -1, -1] };
+    let request = omt_plugin_abi::from_bytes(&omt_plugin_abi::to_bytes(&request)).unwrap();
+    let reply = execute(&request, &mut ctx);
+    let reply = omt_plugin_abi::from_bytes(&omt_plugin_abi::to_bytes(&reply)).unwrap();
+    let HostResponse::BlockCounts { value } = reply else { panic!("{reply:?}") };
+    assert_eq!(value, [("minecraft:oak_log".to_string(), 3)].into());
+    assert!(matches!(execute(&HostRequest::Fill {
+        dim: 0, a: [i32::MIN; 3], b: [i32::MAX; 3], block: "stone".into(), replace: None,
+    }, &mut ctx), HostResponse::Err { .. }));
+    assert!(mock.1.lock().unwrap().is_none());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn streaming_scan_stops_early_and_clears_progress() {
+    use std::sync::atomic::Ordering;
+    let (root, h, mock) = setup("stream");
+    mock.0.lock().unwrap().push(Chunk::default());
+    let shared = crate::runtime::Shared::default();
+    let rect = omt_plugin_abi::Rect {
+        dim: 0, x0: i32::MIN, z0: i32::MAX, x1: i32::MAX, z1: i32::MIN,
+    };
+    let run = |stop: bool| crate::scan::visit(&h, &shared, rect, "scan", std::convert::identity, |_| {
+        assert!(shared.progress().is_some());
+        shared.cancel.store(!stop, Ordering::Relaxed);
+        Ok(!stop)
+    });
+    run(true).unwrap();
+    assert_eq!(mock.2.load(Ordering::Relaxed), 1);
+    assert_eq!(shared.progress(), None);
+    assert_eq!(run(false).unwrap_err(), "cancelled");
+    assert_eq!(mock.2.load(Ordering::Relaxed), 2);
+    assert_eq!(shared.progress(), None);
     let _ = std::fs::remove_dir_all(&root);
 }

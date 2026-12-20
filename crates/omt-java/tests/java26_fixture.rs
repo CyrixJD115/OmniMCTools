@@ -105,3 +105,71 @@ fn java26_fixture_roundtrip() {
     let store = &world as &dyn WorldStore;
     assert_eq!(store.iter_chunks(0).unwrap().count(), chunks.len());
 }
+
+/// Verify the order and the +1 offset against actual blocks. Reading the
+/// packed array directly here avoids a converter encode/decode round trip
+/// falsely confirming a shared transposition or height offset bug.
+#[test]
+#[ignore = "fixture-gated: needs the real Java 26.3 world (OMT_JAVA_FIXTURE / world_ref)"]
+fn java26_heightmap_column_order() {
+    let world = JavaWorld::open(&fixture_dir()).unwrap();
+    assert_eq!(world.data_version(), Some(5023));
+    let mut chunks = world.list_chunks(0).unwrap();
+    // Sample around spawn, including both sides of the negative-coordinate seams.
+    chunks.sort_by_key(|&(x, z)| (x as i64 * x as i64 + z as i64 * z as i64, z, x));
+    let mut full = 0;
+    let mut surface = 0;
+    let mut motion = 0;
+    let mut transposed_surface = 0;
+    let mut transposed_motion = 0;
+    for (cx, cz) in chunks {
+        let chunk = world.read_chunk(0, cx, cz).unwrap().unwrap();
+        if chunk.status.as_deref() != Some("minecraft:full") {
+            continue;
+        }
+        let values = |name: &str| {
+            let (_, packed) = chunk.heightmaps.iter().find(|(n, _)| n == name).unwrap();
+            assert_eq!(packed.len(), 37);
+            let longs: Vec<_> = packed.iter().map(|&l| l as i64).collect();
+            let decoded = omt_world::unpack_java_heightmap(&longs);
+            for (i, &v) in decoded.iter().enumerate() {
+                let direct = (packed[i / 7] >> (9 * (i % 7))) & 0x1ff;
+                assert_eq!(v as u64, direct);
+            }
+            decoded
+        };
+        let world_surface = values("WORLD_SURFACE");
+        let motion_blocking = values("MOTION_BLOCKING");
+        for z in 0..16 {
+            for x in 0..16 {
+                let top = (-64..=319).rev().find_map(|y| {
+                    let name = chunk.block_at(x, y, z)?.name.as_str();
+                    (!matches!(name, "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"))
+                        .then_some((y, name))
+                });
+                let height = top.map_or(0, |(y, _)| (y + 64 + 1) as u16);
+                let idx = z * 16 + x;
+                let transposed = x * 16 + z;
+                assert_eq!(world_surface[idx], height, "chunk {cx},{cz} column {x},{z}");
+                surface += 1;
+                transposed_surface += usize::from(world_surface[transposed] != height);
+                // Restrict this second comparison to unambiguous solid or
+                // fluid surfaces. Avoid guessing collision rules for plants.
+                if let Some((_, "minecraft:stone" | "minecraft:grass_block" | "minecraft:dirt"
+                    | "minecraft:sand" | "minecraft:gravel" | "minecraft:water" | "minecraft:lava")) = top
+                {
+                    assert_eq!(motion_blocking[idx], height, "chunk {cx},{cz} column {x},{z}");
+                    motion += 1;
+                    transposed_motion += usize::from(motion_blocking[transposed] != height);
+                }
+            }
+        }
+        full += 1;
+        if full == 64 {
+            break;
+        }
+    }
+    eprintln!("{full} full chunks, WORLD_SURFACE {surface} exact ({transposed_surface} wrong if transposed), MOTION_BLOCKING {motion} exact ({transposed_motion} wrong if transposed)");
+    assert_eq!(full, 64);
+    assert!(transposed_surface > 0 && transposed_motion > 0, "fixture must discriminate the two layouts");
+}

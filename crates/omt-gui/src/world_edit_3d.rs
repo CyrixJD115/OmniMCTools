@@ -66,6 +66,13 @@ impl EditorState {
             self.preview.on = false;
             return Task::none();
         };
+        if let Err(e) = sel.validate() {
+            self.status = e.to_string();
+            self.preview.on = false;
+            return Task::none();
+        }
+        self.preview.frame = None;
+        self.preview.alloc = None;
         let s = sel.size();
         self.preview.target = [(sel.min[0] + sel.max[0]) as f64 / 2.0 + 0.5, (sel.min[1] + sel.max[1]) as f64 / 2.0, (sel.min[2] + sel.max[2]) as f64 / 2.0 + 0.5];
         self.preview.dist = (s[0].max(s[2]).max(s[1]) as f32 * 2.6).clamp(24.0, 180.0);
@@ -95,12 +102,14 @@ impl EditorState {
 
     pub(crate) fn on_pgrid(&mut self, r: Result<Arc<BlockGrid>, String>, store: Option<&Store>) -> Task<EditMsg> {
         self.preview.building = false;
+        if std::mem::take(&mut self.preview.dirty) {
+            return self.rebuild_preview(store);
+        }
         match r {
             Ok(g) => self.preview.grid = Some(g),
             Err(e) => self.status = format!("3D preview failed: {e}"),
         }
-        let again = if std::mem::take(&mut self.preview.dirty) { self.rebuild_preview(store) } else { Task::none() };
-        Task::batch([self.render_preview(), again])
+        self.render_preview()
     }
 
     pub(crate) fn render_preview(&mut self) -> Task<EditMsg> {
@@ -121,6 +130,10 @@ impl EditorState {
 
     pub(crate) fn on_pframe(&mut self, h: Handle, alloc: Option<iced::widget::image::Allocation>) -> Task<EditMsg> {
         self.preview.rendering = false;
+        if self.preview.grid.is_none() || !self.preview.on {
+            self.preview.pending = false;
+            return Task::none();
+        }
         self.preview.frame = Some(h);
         self.preview.alloc = alloc;
         if self.preview.grid.is_some()
@@ -160,6 +173,8 @@ impl EditorState {
             self.status = format!("corner 1 at {} {} {} — click the opposite corner", c[0], c[1], c[2]);
         }
         self.preview.pick_second = !self.preview.pick_second;
+        self.counts.clear();
+        self.entity_counts.clear();
         self.sync_corners();
         self.render_preview()
     }

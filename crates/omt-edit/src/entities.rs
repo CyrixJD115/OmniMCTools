@@ -32,7 +32,7 @@ fn pos_of(t: &Tag) -> Option<[f64; 3]> {
 }
 
 fn inside(sel: &Sel, p: [f64; 3]) -> bool {
-    sel.contains(p[0].floor() as i32, p[1].floor() as i32, p[2].floor() as i32)
+    p.iter().all(|v| v.is_finite()) && sel.contains(p[0].floor() as i32, p[1].floor() as i32, p[2].floor() as i32)
 }
 
 fn matches(id: &str, filter: Option<&str>) -> bool {
@@ -44,6 +44,8 @@ fn matches(id: &str, filter: Option<&str>) -> bool {
 
 /// Entities inside `sel`.
 pub fn list(w: &EditWorld, dim: u8, sel: Sel) -> Result<Vec<EntityInfo>> {
+    crate::check_dimension(dim)?;
+    sel.validate()?;
     let mut out = Vec::new();
     match w {
         EditWorld::Bedrock(b) => {
@@ -100,41 +102,50 @@ fn bedrock_actors(w: &BedrockWorld, dim: u8, cx: i32, cz: i32) -> Result<Vec<([u
 /// Remove entities inside `sel` (optionally only `filter` type).
 /// Players are never removed.
 pub fn remove(w: &EditWorld, dim: u8, sel: Sel, filter: Option<&str>, cancel: &(dyn Fn() -> bool + Sync)) -> Result<(Report, Undo)> {
-    let keep_player = |id: &str| id.trim_start_matches("minecraft:") == "player";
+    crate::check_dimension(dim)?;
+    sel.validate()?;
+    let keep_player = |id: &str| id.is_empty() || id.trim_start_matches("minecraft:") == "player";
     match w {
         EditWorld::Bedrock(b) => {
             let mut report = Report::default();
-            let mut undo: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
+            let mut undo = crate::history::Records::new();
+            let mut writes = crate::history::Records::new();
             for (cx, cz) in sel.chunks() {
                 if cancel() {
-                    break;
+                    return Err(crate::EditError::Cancelled);
                 }
                 let digp_key = keys::digp_key(cx, cz, dim);
                 let Some(digp) = b.raw_get(&digp_key)? else { continue };
-                let mut keep: Vec<u8> = Vec::with_capacity(digp.len());
-                let mut gone: Vec<Vec<u8>> = Vec::new();
-                for (id, tag) in bedrock_actors(b, dim, cx, cz)? {
-                    let eid = tag.get("identifier").and_then(Tag::as_str).unwrap_or("");
-                    let hit = pos_of(&tag).is_some_and(|p| inside(&sel, p)) && matches(eid, filter) && !keep_player(eid);
-                    if hit {
-                        let k = keys::actor_key(id);
-                        undo.push((k.clone(), b.raw_get(&k)?));
-                        gone.push(k);
+                let (ids, suffix) = digp.as_chunks::<8>();
+                if !suffix.is_empty() {
+                    return Err(crate::EditError::Corrupt("invalid actor index length".into()));
+                }
+                let keys: Vec<_> = ids.iter().map(|&id| keys::actor_key(id)).collect();
+                let records = b.get_exact(&keys)?;
+                let mut keep = Vec::with_capacity(digp.len());
+                for ((id, key), value) in ids.iter().zip(keys).zip(records) {
+                    let remove = value.as_ref().and_then(|v| omt_bedrock::store::parse_actor_nbt(v).ok())
+                        .is_some_and(|n| {
+                            let eid = n.tag.get("identifier").and_then(Tag::as_str).unwrap_or("");
+                            !keep_player(eid) && matches(eid, filter) && pos_of(&n.tag).is_some_and(|p| inside(&sel, p))
+                        });
+                    if remove {
+                        undo.push((key.clone(), value.map(|v| v.to_vec())));
+                        writes.push((key, None));
                     } else {
-                        keep.extend_from_slice(&id);
+                        // Preserve missing or malformed actors exactly as listed.
+                        keep.extend_from_slice(id);
                     }
                 }
-                // Ids whose actor record was missing stay listed as found.
-                let listed: usize = digp.len() / 8;
-                if gone.is_empty() || listed == 0 {
+                if keep.len() == digp.len() {
                     continue;
                 }
-                undo.push((digp_key.clone(), Some(digp.clone())));
-                b.raw_delete_many(&gone)?;
-                b.raw_put_many(&[(digp_key, keep)])?;
-                report.changed += gone.len() as u64;
+                report.changed += ((digp.len() - keep.len()) / 8) as u64;
+                undo.push((digp_key.clone(), Some(digp)));
+                writes.push((digp_key, Some(keep)));
                 report.chunks += 1;
             }
+            b.raw_update(&writes)?;
             Ok((report, Undo::Bedrock(undo)))
         }
         EditWorld::Java(j) => crate::java::for_chunks(j, dim, sel, true, cancel, &mut |t, _, _| {

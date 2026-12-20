@@ -260,11 +260,11 @@ fn reverse_stateful_blocks_restore_java_states_without_loss() {
     let find = |name: &str| -> Vec<&Tag> {
         palette
             .iter()
-            .filter(|t| t.get("Name").and_then(Tag::as_str) == Some(name))
+            .filter(|t| t.get("id").or_else(|| t.get("")).and_then(Tag::as_str) == Some(name))
             .collect()
     };
     let props_of = |t: &Tag| -> BTreeMap<String, String> {
-        t.get("Properties")
+        t.get("properties")
             .and_then(Tag::as_compound)
             .map(|c| c.iter().map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string())).collect())
             .unwrap_or_default()
@@ -316,7 +316,7 @@ fn chained_directions_preserve_the_original_java_state() {
         status: Some("full".into()),
         slices: [(0i8, Slice {
             palette: storage.palette.clone(),
-            indices: storage.indices.clone().expect("indices"),
+            indices: omt_world::packing::permute_xzy_to_yzx(storage.indices.as_deref().expect("indices")),
         })]
         .into_iter()
         .collect(),
@@ -334,9 +334,9 @@ fn chained_directions_preserve_the_original_java_state() {
         .get("palette").and_then(Tag::as_list).unwrap()
         .iter()
         .map(|t| {
-            let name = t.get("Name").and_then(Tag::as_str).unwrap().to_string();
+            let name = t.get("id").or_else(|| t.get("")).and_then(Tag::as_str).unwrap().to_string();
             let props: Vec<(String, String)> = t
-                .get("Properties")
+                .get("properties")
                 .and_then(Tag::as_compound)
                 .map(|c| {
                     let mut v: Vec<(String, String)> = c

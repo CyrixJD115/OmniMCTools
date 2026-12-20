@@ -7,9 +7,14 @@ const LARGE_ARRAY_INLINE: usize = 8;
 
 /// Classic `hexdump -C`-style dump: offset, 16 bytes hex, ASCII gutter.
 pub fn hexdump(bytes: &[u8]) -> String {
+    hexdump_at(bytes, 0)
+}
+
+/// As [`hexdump`], with absolute file offsets for a paged preview.
+pub fn hexdump_at(bytes: &[u8], offset: u64) -> String {
     let mut out = String::new();
     for (i, chunk) in bytes.chunks(16).enumerate() {
-        let base = i * 16;
+        let base = offset.saturating_add(i as u64 * 16);
         out.push_str(&format!("{base:08x}  "));
         for j in 0..16 {
             match chunk.get(j) {
@@ -27,7 +32,7 @@ pub fn hexdump(bytes: &[u8]) -> String {
         out.push_str("|\n");
     }
     if !bytes.is_empty() {
-        out.push_str(&format!("{:08x}\n", bytes.len()));
+        out.push_str(&format!("{:08x}\n", offset.saturating_add(bytes.len() as u64)));
     }
     out
 }

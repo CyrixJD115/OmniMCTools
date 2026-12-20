@@ -1,5 +1,4 @@
-//! OMT's design system: theme presets (Deepslate, Overworld, Nether, End,
-//! Classic) as color tokens, plus the component styles built on them.
+//! OMT's design system: theme presets as color tokens, plus the component styles built on them.
 //!
 //! Look: a modern take on Minecraft's in-game UI — solid block buttons
 //! with a hard darker "lip" under them that collapses when pressed, crisp
@@ -14,249 +13,30 @@ use std::sync::RwLock;
 
 use iced::widget::{button, container, text_input};
 use iced::{Background, Border, Color, Shadow, Theme, Vector, border, gradient};
-use serde::{Deserialize, Serialize};
+mod palettes;
+
+pub use palettes::{ThemeKind, Tokens, tokens_of};
 
 const fn rgb(v: u32) -> Color {
     Color::from_rgb((((v >> 16) & 0xff) as f32) / 255.0, (((v >> 8) & 0xff) as f32) / 255.0, ((v & 0xff) as f32) / 255.0)
 }
 
-/// Theme presets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub enum ThemeKind {
-    /// Dark stone — the default.
-    #[default]
-    Deepslate,
-    /// Light, daylight greens.
-    Overworld,
-    /// Crimson and lava.
-    Nether,
-    /// Void purple and amethyst.
-    End,
-    /// UMT-like slate with blue accents.
-    Classic,
-}
-
-impl ThemeKind {
-    pub const ALL: [ThemeKind; 5] = [Self::Deepslate, Self::Overworld, Self::Nether, Self::End, Self::Classic];
-
-    /// Hero-banner scene of this theme (`None` = follows the time of day).
-    pub fn scene(self) -> Option<omt_art::Scene> {
-        match self {
-            Self::Deepslate => None,
-            Self::Overworld | Self::Classic => Some(omt_art::Scene::Day),
-            Self::Nether => Some(omt_art::Scene::Nether),
-            Self::End => Some(omt_art::Scene::End),
-        }
-    }
-}
-
-impl std::fmt::Display for ThemeKind {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Deepslate => "Deepslate (dark)",
-            Self::Overworld => "Overworld (light)",
-            Self::Nether => "Nether",
-            Self::End => "The End",
-            Self::Classic => "Classic",
-        })
-    }
-}
-
-/// Color tokens of one theme.
-#[derive(Debug, Clone, Copy)]
-pub struct Tokens {
-    /// Page background.
-    pub bg: Color,
-    /// Side rail / top bar base.
-    pub nav: Color,
-    /// Cards and panels.
-    pub surface: Color,
-    /// Hovered / selected surfaces.
-    pub surface_hi: Color,
-    /// Inputs and wells.
-    pub well: Color,
-    pub border: Color,
-    pub border_hi: Color,
-    pub fg: Color,
-    pub muted: Color,
-    pub hint: Color,
-    /// Primary call-to-action fill + its pressed lip.
-    pub accent: Color,
-    pub accent_hi: Color,
-    pub accent_lip: Color,
-    /// Focus rings, selection, links ("diamond").
-    pub info: Color,
-    pub warn: Color,
-    pub danger: Color,
-    pub danger_lip: Color,
-    /// Standard button fill + lip.
-    pub button: Color,
-    pub button_hi: Color,
-    pub button_lip: Color,
-    /// Text on accent fills.
-    pub on_accent: Color,
-    /// Map canvas backdrop.
-    pub map_bg: Color,
-    pub dark: bool,
-}
-
-const DEEPSLATE: Tokens = Tokens {
-    bg: rgb(0x17181c),
-    nav: rgb(0x111215),
-    surface: rgb(0x1f2126),
-    surface_hi: rgb(0x2a2d34),
-    well: rgb(0x131418),
-    border: rgb(0x2e3138),
-    border_hi: rgb(0x4a4e58),
-    fg: rgb(0xeceef1),
-    muted: rgb(0xa3a8b2),
-    hint: rgb(0x6b717c),
-    accent: rgb(0x4aa632),
-    accent_hi: rgb(0x5fc044),
-    accent_lip: rgb(0x23561a),
-    info: rgb(0x3fc8d8),
-    warn: rgb(0xf2c14e),
-    danger: rgb(0xd94444),
-    danger_lip: rgb(0x6e1d1d),
-    button: rgb(0x34373f),
-    button_hi: rgb(0x40444d),
-    button_lip: rgb(0x1a1c20),
-    on_accent: rgb(0xffffff),
-    map_bg: rgb(0x0f1013),
-    dark: true,
-};
-
-const OVERWORLD: Tokens = Tokens {
-    bg: rgb(0xe8ebe3),
-    nav: rgb(0xd5dacb),
-    surface: rgb(0xf7f8f3),
-    surface_hi: rgb(0xffffff),
-    well: rgb(0xffffff),
-    border: rgb(0xc2c8b7),
-    border_hi: rgb(0x8e9783),
-    fg: rgb(0x1b1f19),
-    muted: rgb(0x4f564b),
-    hint: rgb(0x858c80),
-    accent: rgb(0x3c8527),
-    accent_hi: rgb(0x4a9c32),
-    accent_lip: rgb(0x1d4d13),
-    info: rgb(0x16829a),
-    warn: rgb(0xa86a00),
-    danger: rgb(0xc23434),
-    danger_lip: rgb(0x6e1414),
-    button: rgb(0xd0d1d4),
-    button_hi: rgb(0xe0e1e4),
-    button_lip: rgb(0x58585a),
-    on_accent: rgb(0xffffff),
-    map_bg: rgb(0x2a2d27),
-    dark: false,
-};
-
-const NETHER: Tokens = Tokens {
-    bg: rgb(0x1a1113),
-    nav: rgb(0x120b0c),
-    surface: rgb(0x241619),
-    surface_hi: rgb(0x321d22),
-    well: rgb(0x140b0d),
-    border: rgb(0x3e252b),
-    border_hi: rgb(0x63383f),
-    fg: rgb(0xf3e9e6),
-    muted: rgb(0xc0a5a0),
-    hint: rgb(0x80655f),
-    accent: rgb(0xd9622b),
-    accent_hi: rgb(0xef7a3c),
-    accent_lip: rgb(0x6b2a10),
-    info: rgb(0xf2c14e),
-    warn: rgb(0xf2c14e),
-    danger: rgb(0xe23b4e),
-    danger_lip: rgb(0x6e1420),
-    button: rgb(0x3c252a),
-    button_hi: rgb(0x4a2e34),
-    button_lip: rgb(0x1a0d10),
-    on_accent: rgb(0xffffff),
-    map_bg: rgb(0x0f0809),
-    dark: true,
-};
-
-const END: Tokens = Tokens {
-    bg: rgb(0x120f19),
-    nav: rgb(0x0c0a11),
-    surface: rgb(0x1b1725),
-    surface_hi: rgb(0x262033),
-    well: rgb(0x0e0b14),
-    border: rgb(0x312a42),
-    border_hi: rgb(0x524670),
-    fg: rgb(0xf0ecf7),
-    muted: rgb(0xb0a6c4),
-    hint: rgb(0x6f6585),
-    accent: rgb(0x8a62d6),
-    accent_hi: rgb(0xa07be0),
-    accent_lip: rgb(0x3d2470),
-    info: rgb(0x6fe0c8),
-    warn: rgb(0xe8dd8a),
-    danger: rgb(0xe0566a),
-    danger_lip: rgb(0x6a1a2a),
-    button: rgb(0x2e2740),
-    button_hi: rgb(0x3a3150),
-    button_lip: rgb(0x120e1a),
-    on_accent: rgb(0xffffff),
-    map_bg: rgb(0x0a0810),
-    dark: true,
-};
-
-const CLASSIC: Tokens = Tokens {
-    bg: rgb(0x1d2128),
-    nav: rgb(0x16181e),
-    surface: rgb(0x232830),
-    surface_hi: rgb(0x2d333e),
-    well: rgb(0x16181e),
-    border: rgb(0x2c323a),
-    border_hi: rgb(0x474e5a),
-    fg: rgb(0xe8eaed),
-    muted: rgb(0x9aa1ad),
-    hint: rgb(0x66707e),
-    accent: rgb(0x228bf6),
-    accent_hi: rgb(0x3f9cfa),
-    accent_lip: rgb(0x0f4d8f),
-    info: rgb(0x228bf6),
-    warn: rgb(0xe0a030),
-    danger: rgb(0xc04040),
-    danger_lip: rgb(0x5a1d1d),
-    button: rgb(0x2d333e),
-    button_hi: rgb(0x384050),
-    button_lip: rgb(0x14171c),
-    on_accent: rgb(0xffffff),
-    map_bg: rgb(0x121418),
-    dark: true,
-};
-
-static THEME: RwLock<ThemeKind> = RwLock::new(ThemeKind::Deepslate);
+static THEME: RwLock<(ThemeKind, Tokens)> = RwLock::new((ThemeKind::Deepslate, palettes::DEEPSLATE));
 
 /// Switch the active theme (startup + Settings).
 pub fn set_theme(k: ThemeKind) {
     if let Ok(mut t) = THEME.write() {
-        *t = k;
+        *t = (k, tokens_of(k));
     }
 }
 
 pub fn theme_kind() -> ThemeKind {
-    THEME.read().map(|t| *t).unwrap_or_default()
+    THEME.read().map(|t| t.0).unwrap_or_default()
 }
 
 /// Tokens of the active theme.
 pub fn t() -> Tokens {
-    tokens_of(theme_kind())
-}
-
-/// Tokens of any theme (previews).
-pub fn tokens_of(k: ThemeKind) -> Tokens {
-    match k {
-        ThemeKind::Deepslate => DEEPSLATE,
-        ThemeKind::Overworld => OVERWORLD,
-        ThemeKind::Nether => NETHER,
-        ThemeKind::End => END,
-        ThemeKind::Classic => CLASSIC,
-    }
+    THEME.read().map(|t| t.1).unwrap_or(palettes::DEEPSLATE)
 }
 
 pub fn fg() -> Color {
@@ -352,7 +132,7 @@ pub fn button_style(kind: Btn) -> impl Fn(&Theme, button::Status) -> button::Sty
                 s
             }
             Btn::Danger => {
-                let mut s = lip(k.danger, mix(k.danger, Color::WHITE, 0.12), k.danger_lip, status, 4.0);
+                let mut s = lip(mix(k.danger, Color::BLACK, 0.20), mix(k.danger, Color::BLACK, 0.12), k.danger_lip, status, 4.0);
                 s.text_color = Color::WHITE;
                 s
             }

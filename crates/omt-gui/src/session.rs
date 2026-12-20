@@ -64,7 +64,7 @@ impl App {
 
     pub const fn tagline(self) -> &'static str {
         match self {
-            Self::MapViewer => "Explore any world in 2D: styles, sun lighting, night glow, caves, slime chunks, players, bookmarks and PNG export. Opens worlds in place, read-only — nothing is copied.",
+            Self::MapViewer => "Explore any world in 2D: styles, sun lighting, night glow, caves, slime chunks, players, bookmarks and PNG export. Read-only. Folders open in place and archives use a temporary copy.",
             Self::WorldEditor => "ALPHA — experimental. Edit the world itself, Amulet-style: select a box on the map, then Fill, Replace, Clear, Analyze, Copy / Paste and export or import .mcstructure / Java structure files — with undo, on a safe workspace copy.",
             Self::NbtEditor => "Edit the raw saved data of your worlds: world settings, players, entities, chunks and LevelDB keys — with undo/redo, search, copy/paste and a chunk locator.",
             Self::Converter => "Convert worlds between Java and Bedrock (latest versions) with skip-partial-chunks, game mode and per-dimension options; settings and game rules carried over.",
@@ -143,7 +143,7 @@ pub struct WorldSession {
     pub modified: bool,
     /// The original location (equals `root()` for in-place sessions).
     origin_path: PathBuf,
-    /// Opened in place, read-only (no workspace copy).
+    /// Read-only, including temporary extractions of viewer archives.
     pub in_place: bool,
 }
 
@@ -163,18 +163,22 @@ impl WorldSession {
             let title = summary.name.clone();
             return Ok(Self { app, workspace: None, store: Some(store), summary, title, modified: false, origin_path: origin.to_path_buf(), in_place: true });
         }
-        let ws = Workspace::open(origin, base).map_err(|e| e.to_string())?;
+        let mut ws = Workspace::open(origin, base).map_err(|e| e.to_string())?;
         let detected = omt_world::detect(ws.root()).map_err(|e| e.to_string())?;
         let summary = WorldSummary::from_detected(&detected).map_err(|e| e.to_string())?;
-        let store = match Store::open(ws.root()) {
+        let open = if app.read_only() { Store::open_read_only } else { Store::open };
+        let store = match open(ws.root()) {
             Ok(s) => s,
             Err(e) => {
                 let _ = ws.discard();
                 return Err(e);
             }
         };
+        if !app.read_only() && app != App::Converter {
+            ws.enable_recovery().map_err(|e| e.to_string())?;
+        }
         let title = summary.name.clone();
-        Ok(Self { app, workspace: Some(ws), store: Some(store), summary, title, modified: false, origin_path: origin.to_path_buf(), in_place: false })
+        Ok(Self { app, workspace: Some(ws), store: Some(store), summary, title, modified: false, origin_path: origin.to_path_buf(), in_place: app.read_only() })
     }
 
     pub fn root(&self) -> PathBuf {
@@ -225,10 +229,14 @@ impl WorldSession {
                 self.store = Some(store);
                 return Err("a background job is still using the world — wait for it to finish".into());
             }
-            if let Store::Bedrock(w) = store
-                && let Ok(mut w) = Arc::try_unwrap(w)
-            {
-                let _ = omt_world::WorldStore::flush(&mut w);
+            if let Store::Bedrock(mut w) = store {
+                let result = Arc::get_mut(&mut w)
+                    .ok_or_else(|| "world is still in use".to_owned())
+                    .and_then(|db| WorldStore::flush(db).map_err(|e| e.to_string()));
+                if let Err(e) = result {
+                    self.store = Some(Store::Bedrock(w));
+                    return Err(e);
+                }
             }
         }
         Ok(())
@@ -246,8 +254,10 @@ impl WorldSession {
 impl Drop for WorldSession {
     fn drop(&mut self) {
         self.store = None;
-        if let Some(ws) = self.workspace.take() {
-            let _ = ws.discard();
+        // A window close or failed asynchronous save must not destroy edits.
+        // Explicit close consumes the workspace before reaching this path.
+        if self.modified && let Some(ws) = self.workspace.take() {
+            ws.preserve();
         }
     }
 }

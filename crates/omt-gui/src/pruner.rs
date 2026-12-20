@@ -64,7 +64,7 @@ pub enum PrunerMsg {
     MapUi(crate::mapdata::MapUiMsg),
     /// Map look (style, grids, ruler, HUD) — saved by the app.
     Look(crate::maplook::LookMsg),
-    InhabitedReady(Result<HashMap<(i32, i32), i64>, String>),
+    InhabitedReady(u64, Result<HashMap<(i32, i32), i64>, String>),
     SelectLayer(usize),
     ToggleInvert(usize),
     ToggleEnable(usize),
@@ -104,11 +104,13 @@ pub struct PrunerState {
     drag: Option<Drag>,
     polygon: Vec<(f64, f64)>,
     inhabited: Option<HashMap<(i32, i32), i64>>,
+    scan_generation: u64,
+    scanning: bool,
     red: Vec<(i32, i32)>,
     time_op: TimeOp,
     time_value: String,
     confirm: bool,
-    busy: bool,
+    pub(crate) busy: bool,
     /// The rendering row (quality/detail/sun) is expanded.
     render_open: bool,
     /// The time-selection controls are expanded.
@@ -135,6 +137,8 @@ impl Default for PrunerState {
             drag: None,
             polygon: Vec::new(),
             inhabited: None,
+            scan_generation: 0,
+            scanning: false,
             red: Vec::new(),
             time_op: TimeOp::Less,
             time_value: "1200".into(),
@@ -239,27 +243,38 @@ impl PrunerState {
     }
 
     /// The Java InhabitedTime scan the Time layer needs (Bedrock has none).
-    fn inhabited_scan(store: Option<Store>, dim: u8) -> Task<PrunerMsg> {
-        match store {
-            Some(store) if store.edition() == omt_world::Edition::Java => Task::perform(
-                blocking(move || {
-                    store
-                        .prune_world()
-                        .scan(dim, true)
-                        .map(|v| v.into_iter().map(|c| ((c.x, c.z), c.inhabited.unwrap_or(0))).collect())
-                        .map_err(|e| e.to_string())
-                }),
-                PrunerMsg::InhabitedReady,
-            ),
-            _ => Task::none(),
+    fn inhabited_scan(&mut self, store: Option<Store>) -> Task<PrunerMsg> {
+        let Some(Store::Java(world)) = store else { return Task::none() };
+        if self.scanning || self.inhabited.is_some() || !self.selection.needs_inhabited_time() {
+            return Task::none();
         }
+        let dim = self.ctl.dim;
+        let generation = self.scan_generation;
+        self.scanning = true;
+        Task::perform(
+            blocking(move || {
+                Store::Java(world).prune_world().scan(dim, true)
+                    .map(|v| v.into_iter().filter_map(|c| Some(((c.x, c.z), c.inhabited?))).collect())
+                    .map_err(|e| e.to_string())
+            }),
+            move |res| PrunerMsg::InhabitedReady(generation, res),
+        )
+    }
+
+    fn invalidate_scan(&mut self) {
+        self.scan_generation = self.scan_generation.wrapping_add(1);
+        self.scanning = false;
+        self.inhabited = None;
+        self.red.clear();
+        self.confirm = false;
     }
 
     /// (Re)load the current dimension — `rescan` after the world changed.
     fn reload(&mut self, sess: &WorldSession, rescan: bool) -> Task<PrunerMsg> {
+        self.invalidate_scan();
         let store = sess.store.clone();
         let render = self.ctl.load(store.as_ref(), rescan).map(PrunerMsg::Tiles);
-        Task::batch([render, Self::inhabited_scan(store, self.ctl.dim)])
+        Task::batch([render, self.inhabited_scan(store)])
     }
 
     pub fn load(&mut self, sess: &WorldSession) -> Task<PrunerMsg> {
@@ -277,6 +292,11 @@ impl PrunerState {
     }
 
     fn recompute(&mut self) {
+        self.confirm = false;
+        if self.selection.needs_inhabited_time() && self.inhabited.is_none() {
+            self.red.clear();
+            return;
+        }
         let Some(map) = &self.ctl.map else { return };
         let chunks = map.source.chunks();
         let inh = self.inhabited.as_ref();
@@ -286,7 +306,10 @@ impl PrunerState {
             .collect();
     }
 
-    pub fn update(&mut self, sess: &mut WorldSession, msg: PrunerMsg) -> Task<PrunerMsg> {
+    pub fn update(&mut self, sess: &mut WorldSession, msg: PrunerMsg, confirm_prune: bool) -> Task<PrunerMsg> {
+        if self.busy && matches!(msg, PrunerMsg::Optimize | PrunerMsg::Prune | PrunerMsg::ConfirmPrune | PrunerMsg::Dim(_)) {
+            return Task::none();
+        }
         match msg {
             PrunerMsg::Map(ev) => return self.on_map(ev, sess),
             PrunerMsg::Tool(t) => {
@@ -295,11 +318,10 @@ impl PrunerState {
             }
             PrunerMsg::Dim(d) => {
                 if d != self.ctl.dim {
-                    self.inhabited = None;
-                    self.red.clear();
+                    self.invalidate_scan();
                     let store = sess.store.clone();
                     let t = self.ctl.set_dim(d, pruner_opts(d), store.as_ref()).map(PrunerMsg::Tiles);
-                    return Task::batch([t, Self::inhabited_scan(store, d)]);
+                    return Task::batch([t, self.inhabited_scan(store)]);
                 }
             }
             PrunerMsg::MapUi(_) => {
@@ -318,13 +340,19 @@ impl PrunerState {
                 }
                 return t;
             }
-            PrunerMsg::InhabitedReady(res) => match res {
-                Ok(m) => {
-                    self.inhabited = Some(m);
-                    self.recompute();
+            PrunerMsg::InhabitedReady(generation, res) => {
+                if generation != self.scan_generation {
+                    return Task::none();
                 }
-                Err(e) => self.status = format!("InhabitedTime scan failed: {e}"),
-            },
+                self.scanning = false;
+                match res {
+                    Ok(m) => {
+                        self.inhabited = Some(m);
+                        self.recompute();
+                    }
+                    Err(e) => self.status = format!("InhabitedTime scan failed: {e}"),
+                }
+            }
             PrunerMsg::SelectLayer(i) => self.active = Some(i),
             PrunerMsg::ToggleInvert(i) => {
                 if let Some(l) = self.selection.layers.get_mut(i) {
@@ -337,6 +365,7 @@ impl PrunerState {
                     l.enabled = !l.enabled;
                 }
                 self.recompute();
+                return self.inhabited_scan(sess.store.clone());
             }
             PrunerMsg::DeleteLayer(i) => {
                 if i < self.selection.layers.len() {
@@ -353,29 +382,44 @@ impl PrunerState {
             PrunerMsg::TimeOp(op) => self.time_op = op,
             PrunerMsg::TimeValue(v) => self.time_value = v.chars().filter(|c| c.is_ascii_digit()).collect(),
             PrunerMsg::AddTime => {
-                let ticks = self.time_value.parse().unwrap_or(0);
+                let Ok(ticks) = self.time_value.parse() else {
+                    self.status = "Enter a valid number of ticks.".into();
+                    return Task::none();
+                };
                 self.selection.layers.push(Layer::new(Shape::Time { op: self.time_op, ticks }));
                 self.active = Some(self.selection.layers.len() - 1);
                 self.recompute();
+                return self.inhabited_scan(sess.store.clone());
             }
             PrunerMsg::Prune => {
                 if self.red.is_empty() {
                     self.status = "nothing selected".into();
                 } else {
                     self.confirm = true;
+                    if !confirm_prune {
+                        return self.update(sess, PrunerMsg::ConfirmPrune, false);
+                    }
                 }
             }
             PrunerMsg::CancelPrune => self.confirm = false,
             PrunerMsg::ConfirmPrune => {
-                self.confirm = false;
+                if !std::mem::take(&mut self.confirm) || self.red.is_empty() {
+                    return Task::none();
+                }
                 let Some(store) = sess.store.clone() else { return Task::none() };
                 self.busy = true;
                 self.status = format!("Pruning {} chunks…", self.red.len());
                 let (dim, sel) = (self.ctl.dim, self.selection.clone());
+                let mut preview = self.red.clone();
                 return Task::perform(
                     blocking(move || {
                         let w = store.prune_world();
-                        let plan = w.plan(dim, &sel).map_err(|e| e.to_string())?;
+                        let mut plan = w.plan(dim, &sel).map_err(|e| e.to_string())?;
+                        preview.sort_unstable();
+                        plan.selected.sort_unstable();
+                        if preview != plan.selected {
+                            return Err("The selected chunks changed since preview. Review the map and try again.".into());
+                        }
                         let r = w.execute(&plan).map_err(|e| e.to_string())?;
                         Ok(format!(
                             "Deleted {} chunks ({} entities/actors). Save to keep the result, Close to discard.",
@@ -394,7 +438,10 @@ impl PrunerState {
                         // The world changed: rebuild the chunk index + tiles.
                         return self.reload(sess, true);
                     }
-                    Err(e) => self.status = format!("prune failed: {e}"),
+                    Err(e) => {
+                        self.status = format!("prune failed: {e}");
+                        return self.reload(sess, true);
+                    }
                 }
             }
             PrunerMsg::Optimize => {
@@ -592,9 +639,11 @@ impl PrunerState {
         .spacing(4)
         .align_y(iced::Alignment::Center);
         let time_note = if bedrock {
-            "Time: Java & Legacy Console only — Bedrock stores no InhabitedTime."
+            "Time layers require Java InhabitedTime data."
+        } else if self.scanning {
+            "Reading InhabitedTime for this dimension…"
         } else {
-            "Time: select chunks by InhabitedTime (20 ticks = 1 second)."
+            "Select chunks by InhabitedTime (20 ticks = 1 second)."
         };
         let optimize = button(text("⚙ Optimize").size(12))
             .on_press_maybe((bedrock && !self.busy).then_some(PrunerMsg::Optimize))
@@ -623,7 +672,7 @@ impl PrunerState {
             )
         });
         let total = self.ctl.map.as_ref().map_or(0, MapData::chunk_total);
-        let prune_area: Element<'_, PrunerMsg> = if self.confirm {
+        let prune_area: Element<'_, PrunerMsg> = if self.confirm && !self.busy {
             column![
                 text(format!("Delete {} of {} chunks (with their entities and POI)?", self.red.len(), total)).size(12).color(style::warn()),
                 row![

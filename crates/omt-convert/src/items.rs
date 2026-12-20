@@ -14,18 +14,12 @@
 //!
 //! The Bedrock wire shape is grounded in the 1.26.52 fixtures (block
 //! entities carry `{Name: String, Count: Byte, Damage: Short,
-//! WasPickedUp: Byte}` even for plain items). The sub-compound shapes we
-//! could not observe in fixtures (`display`, `ench`, book pages) are
-//! marked **OMT design decision** below and must be revisited when a
-//! fixture with named/enchanted/book items exists (PLAN §8 fixture
-//! checklist).
-//!
-//! Id *values* (item ids, enchantment numeric ids) pass through
-//! unmapped: real mapping tables arrive with the M3 registry generator
-//! (`tools/registry-gen`), which replaces UMT's `database.ndb`. Until
-//! then unmappable ids become [`LossKind::UnmappedId`] rows.
+//! WasPickedUp: Byte}` even for plain items). Extra metadata goes under
+//! `tag`, as in the world browser. Older OMT flat metadata is accepted
+//! on read. Generated registry enchantment IDs are used by default.
 
 use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
 
 use omt_nbt::Tag;
 
@@ -59,31 +53,28 @@ pub enum MixedEraPolicy {
     Reject,
 }
 
-/// Java⇄Bedrock enchantment-id table. Deliberately **empty** by default:
-/// the real table is registry data (M3 `tools/registry-gen`), and
-/// guessing numeric ids would violate the "never silently wrong" rule —
-/// unmapped enchantments are dropped with [`LossKind::UnmappedId`].
+/// Two-way enchantment IDs. Clones share the lookup tables.
 #[derive(Debug, Clone, Default)]
 pub struct EnchantIdMap {
-    java_to_bedrock: HashMap<String, i16>,
-    bedrock_to_java: HashMap<i16, String>,
+    java_to_bedrock: Arc<HashMap<String, i16>>,
+    bedrock_to_java: Arc<HashMap<i16, String>>,
 }
 
 impl EnchantIdMap {
-    /// An empty map (everything unmapped). The M3 registry will provide
-    /// the populated one.
+    /// An empty map (everything unmapped).
     pub fn empty() -> Self {
         Self::default()
     }
 
     /// Build from `(java_id, bedrock_numeric_id)` pairs (both directions).
     pub fn from_pairs(pairs: impl IntoIterator<Item = (String, i16)>) -> Self {
-        let mut map = Self::default();
+        let mut java_to_bedrock = HashMap::new();
+        let mut bedrock_to_java = HashMap::new();
         for (java, bedrock) in pairs {
-            map.bedrock_to_java.insert(bedrock, java.clone());
-            map.java_to_bedrock.insert(java, bedrock);
+            bedrock_to_java.insert(bedrock, java.clone());
+            java_to_bedrock.insert(java, bedrock);
         }
-        map
+        Self { java_to_bedrock: Arc::new(java_to_bedrock), bedrock_to_java: Arc::new(bedrock_to_java) }
     }
 
     pub fn java_to_bedrock(&self, java: &str) -> Option<i16> {
@@ -104,9 +95,10 @@ pub struct ItemConvertOpts {
 
 impl Default for ItemConvertOpts {
     fn default() -> Self {
+        static IDS: OnceLock<EnchantIdMap> = OnceLock::new();
         Self {
             mixed_era: MixedEraPolicy::default(),
-            enchant_ids: EnchantIdMap::empty(),
+            enchant_ids: IDS.get_or_init(|| crate::RegistryRules::embedded().enchant_id_map()).clone(),
         }
     }
 }
@@ -115,9 +107,7 @@ impl Default for ItemConvertOpts {
 // Internal model
 // ---------------------------------------------------------------------------
 
-/// Parsed, edition-neutral stack. Everything we have no rule for stays
-/// in `passthrough` and is re-emitted on the target side only if the
-/// target edition has a slot for it — otherwise it is *reported*.
+/// Parsed, edition-neutral stack. Unknown metadata goes to the loss report.
 #[derive(Debug, Clone, PartialEq)]
 struct StackModel {
     id: String,
@@ -128,7 +118,7 @@ struct StackModel {
     custom_name: Option<String>,
     lore: Option<Vec<String>>,
     /// Java enchantments as `(java_id, level)`.
-    enchants: Vec<(String, i32)>,
+    enchants: Vec<(String, i64)>,
     book: Option<BookModel>,
 }
 
@@ -246,8 +236,8 @@ fn parse_java_tag(
         let bare = key.strip_prefix("minecraft:").unwrap_or(key);
         match bare {
             "custom_name" => {
-                if let Some(name) = value.as_str() {
-                    model.custom_name = Some(name.to_string());
+                if let Some(name) = component_text(value, report, "custom_name") {
+                    model.custom_name = Some(name);
                 } else {
                     report.dropped(
                         format!("{source_name}.{key}"),
@@ -255,14 +245,15 @@ fn parse_java_tag(
                     );
                 }
             }
-            "lore" => match read_string_list(value) {
+            "lore" => match value.as_list().and_then(|l| l.iter()
+                .map(|v| component_text(v, report, "lore")).collect::<Option<Vec<_>>>()) {
                 Some(lines) => model.lore = Some(lines),
                 None => report.dropped(
                     format!("{source_name}.{key}"),
                     format!("lore is not a list of strings ({})", value.type_name()),
                 ),
             },
-            "enchantments" | "Enchantments" | "ench" => {
+            "enchantments" | "stored_enchantments" | "Enchantments" | "StoredEnchantments" | "ench" => {
                 read_java_enchants(value, &mut model.enchants, report, &format!("{source_name}.{key}"));
             }
             "damage" | "Damage" => {
@@ -356,6 +347,24 @@ fn parse_java_tag(
     }
 }
 
+/// Modern strings are literal. Compound text can also contain formatting
+/// or events which cannot be represented in a plain Bedrock string.
+fn component_text(value: &Tag, report: &mut ConversionReport, path: &str) -> Option<String> {
+    if let Tag::String(s) = value {
+        return Some(s.clone());
+    }
+    if let Some(text) = value.get("").and_then(Tag::as_str) {
+        return Some(text.to_owned());
+    }
+    if !matches!(value, Tag::List(_) | Tag::Compound(_)) {
+        return None;
+    }
+    if !matches!(value, Tag::Compound(f) if f.len() == 1 && f[0].0 == "text") {
+        report.record(LossKind::ValueCoerced, path, "rich text reduced to plain text");
+    }
+    Some(crate::block_entities::plain_text(value))
+}
+
 fn read_string_list(value: &Tag) -> Option<Vec<String>> {
     match value {
         Tag::List(items) => items
@@ -371,7 +380,7 @@ fn read_string_list(value: &Tag) -> Option<Vec<String>> {
 /// legacy list (`[{id: String, lvl}]`, or numeric-id `ench`).
 fn read_java_enchants(
     value: &Tag,
-    out: &mut Vec<(String, i32)>,
+    out: &mut Vec<(String, i64)>,
     report: &mut ConversionReport,
     path: &str,
 ) {
@@ -396,7 +405,7 @@ fn read_java_enchants(
                     report.dropped(path, "enchantment entry without id");
                     continue;
                 };
-                let lvl = entry.get("lvl").and_then(Tag::as_i64).unwrap_or(0) as i32;
+                let lvl = entry.get("lvl").and_then(Tag::as_i64).unwrap_or(0);
                 out.push((id, lvl));
             }
             return;
@@ -416,7 +425,7 @@ fn read_java_enchants(
     };
     for (id, lvl) in entries {
         match lvl.as_i64() {
-            Some(lvl) => out.push((id.clone(), lvl as i32)),
+            Some(lvl) => out.push((id.clone(), lvl)),
             None => report.dropped(format!("{path}.{id}"), "enchantment level is not an integer"),
         }
     }
@@ -431,7 +440,7 @@ fn read_java_written_book(
     let mut book = BookModel {
         title: value
             .get("title")
-            .and_then(Tag::as_str)
+            .and_then(|v| v.get("raw").unwrap_or(v).as_str())
             .map(str::to_string),
         author: value
             .get("author")
@@ -442,12 +451,10 @@ fn read_java_written_book(
     match value.get("pages").and_then(Tag::as_list) {
         Some(pages) => {
             for (i, page) in pages.iter().enumerate() {
-                let raw = page.get("raw").and_then(Tag::as_str);
-                let plain = page.as_str();
-                match raw.or(plain) {
+                match component_text(page.get("raw").unwrap_or(page), report, path) {
                     Some(text) => book.pages.push(PageText {
-                        raw: text.to_string(),
-                        filtered: page.get("filtered").and_then(Tag::as_str).map(str::to_string),
+                        raw: text,
+                        filtered: page.get("filtered").map(crate::block_entities::plain_text),
                     }),
                     None => report.dropped(
                         format!("{path}.pages[{i}]"),
@@ -516,31 +523,44 @@ fn parse_bedrock(
         // Java omits zero damage, so normalize it away to keep
         // round-trips free of phantom `minecraft:damage: 0` components.
         damage: stack.get("Damage").and_then(Tag::as_i64).filter(|d| *d != 0),
-        slot: None,
+        slot: stack.get("Slot").and_then(Tag::as_i64),
         custom_name: None,
         lore: None,
         enchants: Vec::new(),
         book: None,
     };
 
-    if let Some(display) = stack.get("display") {
+    let tag = stack.get("tag");
+    let metadata = |key: &str| tag.and_then(|t| t.get(key)).or_else(|| stack.get(key));
+    if let Some(t) = tag {
+        let Some(fields) = t.as_compound() else {
+            return Err(bad_field("tag", "expected Bedrock metadata compound"));
+        };
+        for (key, value) in fields {
+            match key.as_str() {
+                "Damage" => model.damage = value.as_i64().filter(|d| *d != 0),
+                "display" | "ench" | "title" | "author" | "pages" => {}
+                _ => report.dropped(format!("tag.{key}"), "unmapped Bedrock item metadata"),
+            }
+        }
+    }
+    if let Some(display) = metadata("display") {
         model.custom_name = display.get("Name").and_then(Tag::as_str).map(str::to_string);
         model.lore = display.get("Lore").and_then(read_string_list);
     }
 
-    if let Some(ench) = stack.get("ench").and_then(Tag::as_list) {
+    if let Some(ench) = metadata("ench").and_then(Tag::as_list) {
         for entry in ench {
             let numeric = entry.get("id").and_then(Tag::as_i64);
-            let lvl = entry.get("lvl").and_then(Tag::as_i64).unwrap_or(0) as i32;
+            let lvl = entry.get("lvl").and_then(Tag::as_i64).unwrap_or(0);
             match numeric {
-                Some(n) => match opts.enchant_ids.bedrock_to_java(n as i16) {
+                Some(n) => match i16::try_from(n).ok().and_then(|id| opts.enchant_ids.bedrock_to_java(id)) {
                     Some(java) => model.enchants.push((java, lvl)),
                     None => report.record(
                         LossKind::UnmappedId,
                         "ench",
                         format!(
-                            "Bedrock enchant id {n} has no Java mapping in the id table \
-                             (registry data lands with M3 registry-gen)"
+                            "Bedrock enchant id {n} has no Java mapping in the id table"
                         ),
                     ),
                 },
@@ -549,15 +569,15 @@ fn parse_bedrock(
         }
     }
 
-    if stack.get("pages").is_some() || stack.get("title").is_some() || stack.get("author").is_some()
+    if metadata("pages").is_some() || metadata("title").is_some() || metadata("author").is_some()
     {
         model.book = Some(BookModel {
-            title: stack.get("title").and_then(Tag::as_str).map(str::to_string),
-            author: stack.get("author").and_then(Tag::as_str).map(str::to_string),
+            title: metadata("title").and_then(Tag::as_str).map(str::to_string),
+            author: metadata("author").and_then(Tag::as_str).map(str::to_string),
             pages: Vec::new(),
         });
         if let Some(book) = &mut model.book
-            && let Some(pages) = stack.get("pages").and_then(Tag::as_list)
+            && let Some(pages) = metadata("pages").and_then(Tag::as_list)
         {
             for (i, page) in pages.iter().enumerate() {
                 // OMT design decision (no fixture evidence): Bedrock
@@ -599,9 +619,9 @@ fn parse_bedrock(
     if let Some(entries) = stack.as_compound() {
         // `Block` is the placeable block's state, derived from `Name` —
         // Java re-derives it from the id, so it is not a loss.
-        const KNOWN: [&str; 11] = [
+        const KNOWN: [&str; 12] = [
             "Name", "Count", "Damage", "WasPickedUp", "display", "ench", "title", "author",
-            "pages", "Slot", "Block",
+            "pages", "Slot", "Block", "tag",
         ];
         for (key, _) in entries {
             if !KNOWN.contains(&key.as_str()) {
@@ -667,9 +687,10 @@ fn emit_bedrock(model: &StackModel, report: &mut ConversionReport, opts: &ItemCo
     // game itself does.
     out.insert("WasPickedUp", Tag::Byte(0));
 
-    if model.slot.is_some() {
-        report.dropped("Slot", "Java container slot is positional on the Bedrock side");
+    if let Some(slot) = model.slot {
+        out.insert("Slot", Tag::Byte(clamp_int(report, "Slot", slot, i8::MIN as i64, i8::MAX as i64) as i8));
     }
+    let mut metadata = Tag::compound();
 
     if model.custom_name.is_some() || model.lore.is_some() {
         let mut display = Tag::compound();
@@ -682,7 +703,7 @@ fn emit_bedrock(model: &StackModel, report: &mut ConversionReport, opts: &ItemCo
                 Tag::List(lore.iter().cloned().map(Tag::String).collect()),
             );
         }
-        out.insert("display", display);
+        metadata.insert("display", display);
     }
 
     if !model.enchants.is_empty() {
@@ -694,7 +715,7 @@ fn emit_bedrock(model: &StackModel, report: &mut ConversionReport, opts: &ItemCo
                     entry.insert("id", Tag::Short(numeric));
                     entry.insert(
                         "lvl",
-                        Tag::Short(clamp_int(report, "ench.lvl", *lvl as i64, 0, i16::MAX as i64) as i16),
+                        Tag::Short(clamp_int(report, "ench.lvl", *lvl, 0, i16::MAX as i64) as i16),
                     );
                     ench.push(entry);
                 }
@@ -702,23 +723,22 @@ fn emit_bedrock(model: &StackModel, report: &mut ConversionReport, opts: &ItemCo
                     LossKind::UnmappedId,
                     "ench",
                     format!(
-                        "Java enchant `{java_id}` has no Bedrock numeric id in the id table \
-                         (registry data lands with M3 registry-gen)"
+                        "Java enchant `{java_id}` has no Bedrock numeric id in the id table"
                     ),
                 ),
             }
         }
         if !ench.is_empty() {
-            out.insert("ench", Tag::List(ench));
+            metadata.insert("ench", Tag::List(ench));
         }
     }
 
     if let Some(book) = &model.book {
         if let Some(title) = &book.title {
-            out.insert("title", Tag::String(title.clone()));
+            metadata.insert("title", Tag::String(title.clone()));
         }
         if let Some(author) = &book.author {
-            out.insert("author", Tag::String(author.clone()));
+            metadata.insert("author", Tag::String(author.clone()));
         }
         if !book.pages.is_empty() {
             let mut pages = Vec::new();
@@ -733,10 +753,13 @@ fn emit_bedrock(model: &StackModel, report: &mut ConversionReport, opts: &ItemCo
                     );
                 }
             }
-            out.insert("pages", Tag::List(pages));
+            metadata.insert("pages", Tag::List(pages));
         }
     }
 
+    if !metadata.is_empty() {
+        out.insert("tag", metadata);
+    }
     out
 }
 
@@ -744,6 +767,7 @@ fn emit_bedrock(model: &StackModel, report: &mut ConversionReport, opts: &ItemCo
 fn emit_java(model: &StackModel, era: StackEra, report: &mut ConversionReport) -> Tag {
     let mut out = Tag::compound();
     out.insert("id", Tag::String(model.id.clone()));
+    let stored = matches!(model.id.as_str(), "minecraft:enchanted_book" | "enchanted_book");
     match era {
         StackEra::Legacy => {
             out.insert("Count", Tag::Byte(clamp_int(report, "Count", model.count, 1, i8::MAX as i64) as i8));
@@ -774,11 +798,11 @@ fn emit_java(model: &StackModel, era: StackEra, report: &mut ConversionReport) -
                     .map(|(id, lvl)| {
                         let mut e = Tag::compound();
                         e.insert("id", Tag::String(id.clone()));
-                        e.insert("lvl", Tag::Short(*lvl as i16));
+                        e.insert("lvl", Tag::Short(clamp_int(report, "ench.lvl", *lvl, 0, i16::MAX as i64) as i16));
                         e
                     })
                     .collect();
-                tag.insert("Enchantments", Tag::List(ench));
+                tag.insert(if stored { "StoredEnchantments" } else { "Enchantments" }, Tag::List(ench));
             }
             if let Some(book) = &model.book {
                 if let Some(title) = &book.title {
@@ -821,11 +845,11 @@ fn emit_java(model: &StackModel, era: StackEra, report: &mut ConversionReport) -
             if !model.enchants.is_empty() {
                 let mut levels = Tag::compound();
                 for (id, lvl) in &model.enchants {
-                    levels.insert(id.clone(), Tag::Int(*lvl));
+                    levels.insert(id.clone(), Tag::Int(clamp_int(report, "ench.lvl", *lvl, 1, 255) as i32));
                 }
-                let mut ench = Tag::compound();
-                ench.insert("levels", levels);
-                components.insert("minecraft:enchantments", ench);
+                // Since 1.21.5 levels live directly under the component key.
+                let key = if stored { "minecraft:stored_enchantments" } else { "minecraft:enchantments" };
+                components.insert(key, levels);
             }
             if let Some(damage) = model.damage {
                 components.insert("minecraft:damage", Tag::Int(damage as i32));
@@ -853,7 +877,12 @@ fn emit_java(model: &StackModel, era: StackEra, report: &mut ConversionReport) -
                         ),
                     );
                 }
-                components.insert("minecraft:written_book_content", content);
+                let key = if matches!(model.id.as_str(), "minecraft:writable_book" | "writable_book") {
+                    "minecraft:writable_book_content"
+                } else {
+                    "minecraft:written_book_content"
+                };
+                components.insert(key, content);
             }
             if !components.is_empty() {
                 out.insert("components", components);

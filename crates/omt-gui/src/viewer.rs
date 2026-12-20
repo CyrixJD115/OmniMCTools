@@ -232,6 +232,7 @@ impl ViewerState {
         let store = sess.store.as_ref();
         let mut tasks = Vec::new();
         if dim != self.ctl.dim {
+            self.clear_dimension();
             let o = self.opts_dim(dim);
             tasks.push(self.ctl.set_dim(dim, o, store).map(ViewerMsg::Tiles));
         }
@@ -476,6 +477,7 @@ impl ViewerState {
             ViewerMsg::Map(e) => self.on_event(e, store),
             ViewerMsg::MapUi(_) => self.ctl.refill(store).map(ViewerMsg::Tiles),
             ViewerMsg::Dim(d) => {
+                self.clear_dimension();
                 let o = self.opts_dim(d);
                 self.ctl.set_dim(d, o, store).map(ViewerMsg::Tiles)
             }

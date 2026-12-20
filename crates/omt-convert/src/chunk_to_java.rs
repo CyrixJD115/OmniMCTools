@@ -15,7 +15,7 @@
 //!   `InhabitedTime` Long · `sections` · `Heightmaps` · `block_entities` ·
 //!   empty `block_ticks`/`fluid_ticks` lists · `PostProcessing` = 24 empty
 //!   lists (one per section, bottom-up).
-//! - `sections[]`: `Y` Byte · `block_states.palette` [{`Name`, `Properties`}]
+//! - `sections[]`: `Y` Byte · `block_states.palette` (versioned via `omt_java::store::java_palette`)
 //!   with `data` **omitted when the palette has ≤1 entry** (4-bit minimum
 //!   width otherwise) · `biomes.palette` [String] + 64-cell `data` (omitted
 //!   at ≤1 biome).
@@ -31,7 +31,6 @@
 //! module carries each chunk's actors through in [`JavaChunkWrite::entities`]
 //! with the honest per-chunk loss rows.
 
-use std::collections::BTreeMap;
 
 use omt_nbt::{ByteOrder, Nbt, Tag};
 use omt_world::{BedrockBiomeSlot, Chunk, packing};
@@ -95,7 +94,18 @@ pub fn bedrock_chunk_to_java_with(
     filter: &ProtoFilter,
     data_version: u32,
 ) -> Result<BedrockConversion, crate::error::ConvertError> {
-    let mut report = ConversionReport::new();
+    convert_with_layers(chunk, rules, reverse, filter, data_version, Default::default())
+}
+
+pub(crate) fn convert_with_layers(
+    chunk: &Chunk,
+    rules: &RegistryRules,
+    reverse: &crate::rules::ReverseBlockRules,
+    filter: &ProtoFilter,
+    data_version: u32,
+    overlays: crate::layers::Overlays,
+) -> Result<BedrockConversion, crate::error::ConvertError> {
+    let mut report = overlays.report;
     if filter.should_drop(ChunkEra::Modern, chunk.status.as_deref()) {
         filter.record_skip(
             &mut report,
@@ -112,21 +122,24 @@ pub fn bedrock_chunk_to_java_with(
     let overrides: std::collections::HashMap<(usize, i32, usize), &Tag> = chunk
         .block_entities
         .iter()
-        .filter(|be| matches!(be.get("id").and_then(Tag::as_str), Some("Bed" | "Banner" | "FlowerPot" | "Skull")))
+        .filter(|be| matches!(be.get("id").and_then(Tag::as_str), Some("Bed" | "Banner" | "FlowerPot" | "Skull" | "Chest")))
         .filter_map(|be| {
-            let (x, y, z) = (be.get("x")?.as_i64()?, be.get("y")?.as_i64()?, be.get("z")?.as_i64()?);
-            Some(((x.rem_euclid(16) as usize, y as i32, z.rem_euclid(16) as usize), be))
+            let (x, y, z) = crate::block_entities::xyz(be)?;
+            (x.div_euclid(16) == chunk.x && z.div_euclid(16) == chunk.z)
+                .then_some(((x.rem_euclid(16) as usize, y, z.rem_euclid(16) as usize), be))
         })
         .collect();
 
     let mut sections: Vec<Tag> = Vec::new();
     // The Bedrock→Java state inverse, derived once per chunk from the one
     // rule table (see `rules::ReverseBlockRules`), built by the caller.
+    let ctx = SectionContext { rules, reverse, data_version, chunk, overrides };
     for (slot_y, slice) in &chunk.slices {
-        if is_all_air(slice) {
-            continue; // empty sections are omitted entirely
+        let water = overlays.water.get(slot_y).map_or(&[][..], Vec::as_slice);
+        if water.is_empty() && is_all_air(slice) {
+            continue;
         }
-        let section = section_nbt(*slot_y, slice, chunk, rules, reverse, &overrides, &mut report)?;
+        let section = section_nbt(*slot_y, slice, &ctx, water, &mut report)?;
         sections.push(section);
     }
 
@@ -157,7 +170,9 @@ pub fn bedrock_chunk_to_java_with(
     ];
     if !chunk.block_entities.is_empty() {
         let items = crate::items::ItemConvertOpts { enchant_ids: rules.enchant_id_map(), ..Default::default() };
-        let block_at = |_x: i32, _y: i32, _z: i32| None;
+        let block_at = |x: i32, y: i32, z: i32| chunk
+            .block_at(x.rem_euclid(16) as usize, y, z.rem_euclid(16) as usize)
+            .map(|b| b.name.clone());
         let mut ctx = crate::block_entities::BeCtx { items: &items, block_at: &block_at, report: &mut report };
         let tiles: Vec<Tag> = chunk
             .block_entities
@@ -194,15 +209,21 @@ fn is_all_air(slice: &omt_world::Slice) -> bool {
         .all(|&i| slice.palette.get(i as usize).is_none_or(|b| b.name == omt_world::BlockState::AIR))
 }
 
+struct SectionContext<'a> {
+    chunk: &'a Chunk,
+    rules: &'a RegistryRules,
+    reverse: &'a crate::rules::ReverseBlockRules,
+    data_version: u32,
+    overrides: std::collections::HashMap<(usize, i32, usize), &'a Tag>,
+}
+
 /// Build one section compound: block palette + data, biomes downsampled
 /// from the Bedrock per-block record to Java 4³ cells.
 fn section_nbt(
     slot_y: i8,
     slice: &omt_world::Slice,
-    chunk: &Chunk,
-    rules: &RegistryRules,
-    reverse: &crate::rules::ReverseBlockRules,
-    overrides: &std::collections::HashMap<(usize, i32, usize), &Tag>,
+    ctx: &SectionContext<'_>,
+    water: &[usize],
     report: &mut ConversionReport,
 ) -> Result<Tag, crate::error::ConvertError> {
     // Palette: Bedrock → Java through the derived inverse table (exact
@@ -212,7 +233,10 @@ fn section_nbt(
     let mut index_map = Vec::with_capacity(slice.palette.len());
     let mut reported = std::collections::BTreeSet::new();
     for state in &slice.palette {
-        let out = reverse.map_block(state, &mut reported, report);
+        let mut out = ctx.reverse.map_block(state, &mut reported, report);
+        // All three Java chest types collapse to the same Bedrock block.
+        // Pairing is stored only in the tile, never in the shared palette.
+        crate::chest::reset_type(&mut out.state);
         let idx = match palette.iter().position(|s| s == &out.state) {
             Some(i) => i,
             None => {
@@ -227,15 +251,23 @@ fn section_nbt(
         .iter()
         .map(|&i| index_map.get(i as usize).copied().unwrap_or(0))
         .collect();
+    if !water.is_empty() {
+        crate::layers::apply_water(water, &mut palette, &mut indices, report);
+    }
     // Tile-driven block rewrites (bed/banner color, potted plant, heads).
     let base_y = slot_y as i32 * 16;
-    for (&(lx, y, lz), be) in overrides {
+    for (&(lx, y, lz), be) in &ctx.overrides {
         if y < base_y || y >= base_y + 16 {
             continue;
         }
         let i = ((y - base_y) as usize) * 256 + lz * 16 + lx;
         let Some(current) = indices.get(i).and_then(|&p| palette.get(p as usize)).cloned() else { continue };
-        if let Some(new) = crate::block_entities::java_block_override(be, &current) {
+        let replacement = if be.get("id").and_then(Tag::as_str) == Some("Chest") {
+            crate::chest::read_pair(be, &current, report)
+        } else {
+            crate::block_entities::java_block_override(be, &current)
+        };
+        if let Some(new) = replacement {
             let idx = palette.iter().position(|s| *s == new).unwrap_or_else(|| {
                 palette.push(new);
                 palette.len() - 1
@@ -248,10 +280,10 @@ fn section_nbt(
         ("Y".to_string(), Tag::Byte(slot_y)),
         (
             "block_states".to_string(),
-            Tag::Compound(block_states_nbt(&palette, &indices)),
+            Tag::Compound(block_states_nbt(&palette, &indices, ctx.data_version)),
         ),
     ];
-    if let Some(biomes) = section_biomes(chunk, slot_y, rules, report) {
+    if let Some(biomes) = section_biomes(ctx.chunk, slot_y, ctx.rules, &ctx.reverse.biomes, report) {
         fields.push(("biomes".to_string(), biomes));
     } else {
         report.record(
@@ -269,27 +301,10 @@ fn section_nbt(
 fn block_states_nbt(
     palette: &[omt_world::BlockState],
     indices: &[u16],
+    data_version: u32,
 ) -> Vec<(String, Tag)> {
-    let entries: Vec<Tag> = palette
-        .iter()
-        .map(|state| {
-            let mut fields = vec![("Name".to_string(), Tag::String(state.name.clone()))];
-            if !state.properties.is_empty() {
-                fields.push((
-                    "Properties".to_string(),
-                    Tag::Compound(
-                        state
-                            .properties
-                            .iter()
-                            .map(|(k, v)| (k.clone(), Tag::String(v.clone())))
-                            .collect(),
-                    ),
-                ));
-            }
-            Tag::Compound(fields)
-        })
-        .collect();
-    let mut fields = vec![("palette".to_string(), Tag::List(entries))];
+    let entries = omt_java::store::java_palette(palette, data_version);
+    let mut fields = vec![("palette".to_string(), entries)];
     let data = packing::pack_java_indices(indices, palette.len());
     if !data.is_empty() {
         fields.push(("data".to_string(), Tag::LongArray(data)));
@@ -306,6 +321,7 @@ fn section_biomes(
     chunk: &Chunk,
     slot_y: i8,
     rules: &RegistryRules,
+    biome_names: &std::collections::BTreeMap<i32, String>,
     report: &mut ConversionReport,
 ) -> Option<Tag> {
     let slots = chunk.bedrock_biomes.as_ref()?;
@@ -350,27 +366,18 @@ fn section_biomes(
         }
     };
 
-    let biome_names = rules.biome_names();
-    let names: Vec<String> = palette_ids
-        .iter()
-        .map(|&id| rules.map_biome_to_java(&biome_names, id, &mut reported_ids, report))
-        .collect();
-    let name_positions: BTreeMap<&str, u16> = names
-        .iter()
-        .enumerate()
-        .map(|(i, n)| (n.as_str(), i as u16))
-        .collect();
-    // Dedup: cells reference palette positions; collapse equal names.
-    let java_palette: Vec<String> = {
-        let mut seen = Vec::new();
-        for n in &names {
-            if !seen.contains(n) {
-                seen.push(n.clone());
-            }
-        }
-        seen
-    };
-    let remap: Vec<u16> = names.iter().map(|n| name_positions[n.as_str()]).collect();
+    // Distinct Bedrock ids can fold onto a single Java biome. Remap
+    // against the compacted palette so later cells never point past it.
+    let mut java_palette = Vec::new();
+    let mut remap = Vec::with_capacity(palette_ids.len());
+    for id in palette_ids {
+        let name = rules.map_biome_to_java(biome_names, id, &mut reported_ids, report);
+        let index = java_palette.iter().position(|n| n == &name).unwrap_or_else(|| {
+            java_palette.push(name);
+            java_palette.len() - 1
+        });
+        remap.push(index as u16);
+    }
     let cells: Vec<u16> = cell_ids.iter().map(|&c| remap[c as usize]).collect();
 
     let mut fields = vec![(

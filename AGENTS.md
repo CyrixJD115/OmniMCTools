@@ -83,9 +83,9 @@ except `omt-convert` (which composes java/bedrock codecs) and the binaries.
   add it there with the probe that proved it — `crates/omt-bedrock/examples/`
   keeps the probes.
 - **Testing bar:** unit tests next to code + byte-faithful round trips for
-  codecs + at least one end-to-end path per milestone. Java fixture still
-  missing: Java-side facts marked "pending Java fixture" in PLAN.md are
-  assumptions to verify, not facts — say so in doc comments.
+  codecs + at least one end-to-end path per milestone. Java 26.3 and Bedrock fixtures live outside git. Use
+  `OMT_JAVA_FIXTURE` and `OMT_BEDROCK_FIXTURE` for the gated tests. Record
+  the specific fixture and probe before generalizing a format observation.
 - **Errors are values.** Malformed input is a typed error, never a panic;
   `expect()` only for genuinely impossible states.
 - **Commits:** small and conventional (`feat:`, `fix:`, `docs:`, `chore:`).
@@ -99,7 +99,6 @@ except `omt-convert` (which composes java/bedrock codecs) and the binaries.
 Work milestone-by-milestone per PLAN.md §4/§9. When a milestone's criteria
 are met: run the full workspace build+tests, stamp the ledger entry with the
 date and "As built" notes (including deviations), and update §7/§8 statuses.
-M3 is current: chunk pipeline done (see ledger); `tools/registry-gen` and
-the semantic block-state mapping table are blocked on a **pinned
-`client.jar`** and a **real Java fixture world** — drop both into
-`world_ref/` to unblock.
+Keep the embedded `crates/omt-cli/roadmap.json` in sync. The registry is
+generated and Java 26.3 has fixture coverage. M4 conversion fidelity and M8
+native platform acceptance still have open items in the ledger.

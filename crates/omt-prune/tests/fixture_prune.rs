@@ -21,11 +21,10 @@ fn fixture(env: &str, fallback: &str) -> Option<PathBuf> {
     p.join("level.dat").is_file().then_some(p)
 }
 
-fn scratch(name: &str) -> PathBuf {
-    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/omt-prune-fixtures").join(name);
-    let _ = std::fs::remove_dir_all(&p);
-    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-    p
+fn scratch(name: &str) -> tempfile::TempDir {
+    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/omt-prune-fixtures");
+    std::fs::create_dir_all(&p).unwrap();
+    tempfile::Builder::new().prefix(name).tempdir_in(p).unwrap()
 }
 
 /// Raw (decompressed) payload of every chunk in every region of `dir`.
@@ -53,7 +52,8 @@ fn java_prune_keeps_survivors_byte_identical() {
         eprintln!("skipped: no Java fixture");
         return;
     };
-    let work = scratch("java");
+    let scratch = scratch("java");
+    let work = scratch.path().join("world");
     omt_world::workspace::copy_dir(&src, &work).unwrap();
     let world = PruneWorld::open(&work).unwrap();
     let selection = Selection::new(vec![
@@ -87,7 +87,6 @@ fn java_prune_keeps_survivors_byte_identical() {
     let again = PruneWorld::open(&work).unwrap().plan(0, &selection).unwrap();
     assert!(again.selected.is_empty());
     assert_eq!(again.total, plan.kept());
-    let _ = std::fs::remove_dir_all(&work);
 }
 
 #[test]
@@ -97,7 +96,8 @@ fn bedrock_prune_is_dimension_exact() {
         eprintln!("skipped: set OMT_BEDROCK_NETHER_FIXTURE");
         return;
     };
-    let work = scratch("bedrock");
+    let scratch = scratch("bedrock");
+    let work = scratch.path().join("world");
     omt_world::workspace::copy_dir(&src, &work).unwrap();
     let world = PruneWorld::open(&work).unwrap();
     let counts = |w: &PruneWorld| -> Vec<usize> { (0..3).map(|d| w.scan(d, false).unwrap().len()).collect() };
@@ -121,7 +121,6 @@ fn bedrock_prune_is_dimension_exact() {
     drop(world);
     let reopened = PruneWorld::open(&work).unwrap();
     assert_eq!(counts(&reopened), after, "survives compaction + reopen");
-    let _ = std::fs::remove_dir_all(&work);
 }
 
 /// Raw LevelDB snapshot of a world: key → exact value bytes.
@@ -155,7 +154,8 @@ fn bedrock_prune_export_keeps_survivors_byte_identical() {
     let before = raw_db(&src);
 
     // Workspace copy (what the GUI opens).
-    let base = scratch("bedrock-export-base");
+    let scratch = scratch("bedrock-export-base");
+    let base = scratch.path().join("workspace");
     let ws = omt_world::workspace::Workspace::open(&src, &base).unwrap();
 
     // Prune a split through the overworld inside the workspace.
@@ -217,5 +217,4 @@ fn bedrock_prune_export_keeps_survivors_byte_identical() {
     // And the exported world still opens with our store.
     let check = PruneWorld::open(&unpack).unwrap();
     assert_eq!(check.scan(0, false).unwrap().len(), plan.kept());
-    let _ = std::fs::remove_dir_all(&base);
 }

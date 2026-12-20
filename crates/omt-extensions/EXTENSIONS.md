@@ -163,6 +163,7 @@ A world `w` has `w.name`, `w.path`, `w.edition` (`"JAVA"`/`"BEDROCK"`),
 | `w:block(dim, x, y, z)` | `name, { property = value }` |
 | `w:biome(dim, x, y, z)` | biome name (`nil` if unloaded) |
 | `w:height(dim, x, z)` | highest non-air block Y (surface), or `nil` |
+| `w:block_counts(dim, x0, y0, z0, x1, y1, z1)` | table of non-air block counts keyed by namespaced ID |
 | `w:block_entities(dim, x0, z0, x1, z1, filter)` | `{ {x, y, z, id, kind, tag}, … }`; `filter` = kind substring (`"sign"`) or `function(be) return … end` |
 | `w:containers(dim, x0, z0, x1, z1)` | `{ {x, y, z, kind, rows, cols, items, tag}, … }` — chests, barrels, shulkers, hoppers, furnaces, dispensers… |
 | `w:entities(dim, x0, z0, x1, z1)` | `{ {id, x, y, z, tag}, … }` |
@@ -188,9 +189,23 @@ ctx.world:set_block_entity(0, c.x, c.y, c.z, c.tag)
 ctx.world:set_block(0, 0, 100, 0, "gold_block")
 ```
 
-`dim`: 0 Overworld, 1 Nether, 2 End. Rectangles are block coordinates;
-long scans report progress and stop when the user presses **Stop**. Queries
-return at most 20 000 results.
+Dimension IDs are 0 for the Overworld, 1 for the Nether and 2 for the End.
+Scans use inclusive block coordinates in either corner order. They read one
+chunk at a time, report progress and respond to **Stop**. Entity and
+container queries stop at 20,000 results.
+
+Use `block_counts` to total materials or locate ore in generated terrain.
+It combines state variants under one ID, skips missing chunks and excludes
+air, cave air and void air. Water and lava count as blocks. If more than
+20,000 distinct IDs occur, the query raises an error so the caller can
+split the box. A cancelled scan also raises an error.
+
+```lua
+local counts = ctx.world:block_counts(0, -16, -64, -16, 15, 15, 15)
+local diamonds = (counts["minecraft:diamond_ore"] or 0)
+    + (counts["minecraft:deepslate_diamond_ore"] or 0)
+omt.notify(diamonds .. " diamond ore blocks")
+```
 
 ### NBT — `omt.nbt`
 

@@ -1,6 +1,7 @@
 //! `omt-java` — Java Edition world storage for OmniMCTools.
 
 pub mod legacy_chunk;
+mod lz4;
 pub mod region;
 pub mod store;
 

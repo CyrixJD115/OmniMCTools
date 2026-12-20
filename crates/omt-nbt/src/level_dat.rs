@@ -63,9 +63,10 @@ impl BedrockLevelDat {
         version_array(self.nbt.tag.get("MinimumCompatibleClientVersion"))
     }
 
-    /// Seconds the world has been played (`Time` tag).
+    /// World age in game seconds at 20 ticks per second. Time is the
+    /// adjustable day clock, so an absent age stays unknown.
     pub fn time_played(&self) -> Option<i64> {
-        self.nbt.tag.get("Time")?.as_i64()
+        self.nbt.tag.get("currentTick")?.as_i64().filter(|v| *v >= 0).map(|v| v / 20)
     }
 
     pub fn game_type(&self) -> Option<i32> {

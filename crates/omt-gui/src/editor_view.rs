@@ -1,7 +1,8 @@
 //! Rendering for one NBT editor tab (pure view — no domain logic).
 
 use iced::widget::{button, column, container, row, scrollable, space, text, text_input};
-use iced::{Color, Element, Length};
+use iced::{Element, Length};
+use crate::assets;
 
 use crate::dictionary;
 use crate::editor::{ChangeKind, EditorMsg, EditorTab};
@@ -27,7 +28,7 @@ pub fn search_id() -> iced::widget::Id {
 /// Wraps an editor message into the parent's message type.
 pub type Wrap<'a, M> = std::rc::Rc<dyn Fn(EditorMsg) -> M + 'a>;
 
-pub fn view<'a, M: Clone + 'a>(tab: &'a EditorTab, wrap: Wrap<'a, M>) -> Element<'a, M> {
+pub fn view<'a, M: Clone + 'a>(tab: &'a EditorTab, friendly: bool, wrap: Wrap<'a, M>) -> Element<'a, M> {
     let w = wrap.clone();
     let msg = move |m: EditorMsg| w(m);
 
@@ -60,12 +61,13 @@ pub fn view<'a, M: Clone + 'a>(tab: &'a EditorTab, wrap: Wrap<'a, M>) -> Element
         text("Find").size(12).color(style::muted()),
         text_input("name or value…", &tab.search_input)
             .id(search_id())
+            .on_submit(msg(EditorMsg::SearchNext))
             .on_input({ let w = wrap.clone(); move |q| w(EditorMsg::SearchInput(q)) })
             .size(13)
             .width(260)
             .style(style::input()),
-        tool_button("Next ▸", Btn::Ghost, Some(msg(EditorMsg::SearchNext))),
-        text(format!("{}/{}", tab.search_cursor() + 1, tab.search_hit_count().max(1)))
+        tool_button("Next ▸", Btn::Ghost, (tab.search_hit_count() > 0).then(|| msg(EditorMsg::SearchNext))),
+        text(format!("{}/{}", (tab.search_cursor() + 1).min(tab.search_hit_count()), tab.search_hit_count()))
             .size(12)
             .color(style::muted()),
     ]
@@ -76,7 +78,7 @@ pub fn view<'a, M: Clone + 'a>(tab: &'a EditorTab, wrap: Wrap<'a, M>) -> Element
     // ---- tree ---------------------------------------------------------------
     let mut tree = iced::widget::Column::new().spacing(1);
     for r in &tab.rows {
-        tree = tree.push(row_line(r, wrap.clone()));
+        tree = tree.push(row_line(r, friendly, wrap.clone()));
     }
     if tab.truncated {
         tree = tree.push(
@@ -87,7 +89,7 @@ pub fn view<'a, M: Clone + 'a>(tab: &'a EditorTab, wrap: Wrap<'a, M>) -> Element
     }
 
     // ---- selection panel ----------------------------------------------------
-    let panel = selection_panel(tab, wrap.clone());
+    let panel = selection_panel(tab, friendly, wrap.clone());
 
     column![
         toolbar,
@@ -115,50 +117,60 @@ fn tool_button<M: Clone>(label: &str, kind: Btn, on_press: Option<M>) -> button:
     .padding([5, 10])
 }
 
-fn row_line<'a, M: Clone + 'a>(r: &'a crate::editor::Row, wrap: Wrap<'a, M>) -> Element<'a, M> {
-    let indent = "  ".repeat(r.depth);
-    let marker = if r.is_container {
-        if r.expanded { "▾" } else { "▸" }
+fn row_line<'a, M: Clone + 'a>(r: &'a crate::editor::Row, friendly: bool, wrap: Wrap<'a, M>) -> Element<'a, M> {
+    let marker: Element<'a, M> = if r.is_container {
+        let arrow = if r.expanded { omt_art::Glyph::ChevronDown } else { omt_art::Glyph::ChevronRight };
+        button(assets::glyph(arrow, style::muted(), 16.0))
+            .padding(2)
+            .on_press(wrap(EditorMsg::ToggleExpand(r.path.to_string())))
+            .style(style::button_style(Btn::Ghost))
+            .into()
     } else {
-        " "
+        space::horizontal().width(20).into()
     };
     let ext_color = r.extra_color();
     let name_color = match r.changed {
         Some(ChangeKind::Added) => style::success(),
         Some(ChangeKind::Edited) => style::warn(),
         None if r.search_hit => style::info(),
-        None => ext_color.unwrap_or(Color::WHITE),
+        None => ext_color.unwrap_or_else(style::fg),
     };
-    let (name, action) = if r.is_container {
-        (
-            format!("{marker} {indent}{} ({})", r.label, r.child_count),
-            EditorMsg::ToggleExpand(r.path.to_string()),
-        )
+    let name = if r.is_container {
+        format!("{} ({})", r.label, r.child_count)
     } else {
-        (format!(" {marker} {indent}{}", r.label), EditorMsg::Select(r.path.to_string()))
+        r.label.clone()
     };
+    // Separate expansion from selection. Containers need to be selectable
+    // without collapsing them before adding or renaming their children.
+    let label = row![assets::tag_icon(r.kind), text(name).color(name_color).size(13)]
+        .align_y(iced::Alignment::Center)
+        .spacing(6);
     let mut line = row![
-        button(text(name).color(name_color).size(13))
-            .on_press(wrap(action))
-            .style(style::button_style(Btn::Ghost))
-            .padding(2),
+        space::horizontal().width((r.depth.min(15) * 12) as u32),
+        marker,
+        button(label)
+            .on_press(wrap(EditorMsg::Select(r.path.to_string())))
+            .style(style::button_style(if r.selected { Btn::RailOn } else { Btn::Ghost }))
+            .padding([2, 4]),
     ]
-    .spacing(8)
+    .spacing(4)
     .align_y(iced::Alignment::Center);
 
     // Friendly label from the dictionary (raw key stays first — editing
     // identity is preserved; known names gain a readable title).
-    if let Some(entry) = dictionary::lookup(&r.label) {
+    if friendly && let Some(entry) = dictionary::lookup(&r.label)
+        && !entry.label.eq_ignore_ascii_case(&r.label)
+    {
         line = line.push(text(entry.label).size(12).color(style::fg()));
     }
-    line = line.push(text(r.type_name).size(11).color(style::muted()));
+    line = line.push(text(r.kind.name()).size(11).color(style::muted()));
     if let Some(v) = &r.value_snbt {
         let shown: String = v.chars().take(80).collect();
-        let more = if v.len() > 80 { "…" } else { "" };
+        let more = if v.len() > shown.len() { "…" } else { "" };
         let val_color = if r.search_hit { style::info() } else { style::muted() };
         line = line.push(text(format!("{shown}{more}")).size(12).color(val_color));
     }
-    if let Some(decoded) = r.value_snbt.as_deref().and_then(|v| dictionary::decode(&r.label, v)) {
+    if friendly && let Some(decoded) = r.value_snbt.as_deref().and_then(|v| dictionary::decode(&r.label, v)) {
         line = line.push(text(format!("= {decoded}")).size(12).color(style::accent()));
     }
     // Extension-provided annotation (e.g. "day 3, 09:30 in-game").
@@ -175,7 +187,7 @@ fn row_line<'a, M: Clone + 'a>(r: &'a crate::editor::Row, wrap: Wrap<'a, M>) -> 
     line.into()
 }
 
-fn selection_panel<'a, M: Clone + 'a>(tab: &'a EditorTab, wrap: Wrap<'a, M>) -> Element<'a, M> {
+fn selection_panel<'a, M: Clone + 'a>(tab: &'a EditorTab, friendly: bool, wrap: Wrap<'a, M>) -> Element<'a, M> {
     let w = wrap.clone();
     let msg = move |m: EditorMsg| w(m);
     let mut panel = column![text("Selected tag").size(14)].spacing(8);
@@ -186,16 +198,18 @@ fn selection_panel<'a, M: Clone + 'a>(tab: &'a EditorTab, wrap: Wrap<'a, M>) -> 
         }
         Some(r) => {
             // Heading: friendly label when known, raw path underneath.
-            if let Some(entry) = dictionary::lookup(&r.label) {
+            if friendly && let Some(entry) = dictionary::lookup(&r.label) {
                 panel = panel.push(text(entry.label).size(14));
             }
             panel = panel.push(
                 row![
-                    text(r.path.to_string()).size(11).color(style::muted()),
+                    assets::tag_icon(r.kind),
+                    text(r.kind.name()).size(12),
+                    text(if r.path.is_root() { "(root)".into() } else { r.path.to_string() }).size(12).color(style::muted()),
                 ]
                 .spacing(8),
             );
-            if let Some(entry) = dictionary::lookup(&r.label) {
+            if friendly && let Some(entry) = dictionary::lookup(&r.label) {
                 panel = panel.push(
                     container(text(entry.desc).size(12).color(style::muted()))
                         .style(style::card())
@@ -221,61 +235,54 @@ fn selection_panel<'a, M: Clone + 'a>(tab: &'a EditorTab, wrap: Wrap<'a, M>) -> 
             if let Some(acts) = crate::editor_actions::action_buttons(tab, &r.path, &r.label, { let w = wrap.clone(); move |m| w(m) }) {
                 panel = panel.push(acts);
             }
-            if let Some(decoded) = r.value_snbt.as_deref().and_then(|v| dictionary::decode(&r.label, v)) {
+            if friendly && let Some(decoded) = r.value_snbt.as_deref().and_then(|v| dictionary::decode(&r.label, v)) {
                 panel = panel.push(
                     row![text("Meaning: ").size(12).color(style::muted()), text(decoded).size(12).color(style::accent())]
                         .spacing(4),
                 );
             }
 
-            // Inline value editing for scalars/arrays.
-            if let Some(current) = &r.value_snbt {
-                let _ = current;
-                panel = panel.push(text("Value (SNBT — edit and press Enter)").size(12));
-                panel = panel.push(
+            if !r.is_container {
+                panel = panel.push(text("Value (SNBT)").size(12)).push(
                     text_input("e.g. 42, \"text\", 1.5f, [I; 1, 2]", &tab.value_input)
                         .on_input({ let w = wrap.clone(); move |t| w(EditorMsg::ValueInput(t)) })
                         .on_submit(msg(EditorMsg::CommitValue))
                         .size(13)
                         .style(style::input()),
-                );
-                panel = panel.push(
-                    row![
-                        action_button("Apply value", Btn::Primary, msg(EditorMsg::CommitValue)),
-                        action_button("Copy SNBT", Btn::Standard, msg(EditorMsg::CopySelected)),
-                        action_button("Delete", Btn::Danger, msg(EditorMsg::DeleteSelected)),
-                    ]
-                    .spacing(6),
-                );
-            } else {
-                // Container: rename (keys only), children controls.
-                let is_key = matches!(r.path.last(), Some(omt_nbt::PathSeg::Key(_)));
-                if is_key && !r.path.is_root() {
+                ).push(action_button("Apply value", Btn::Primary, msg(EditorMsg::CommitValue)));
+            }
+            // Both scalar and container children can be renamed or moved.
+            let mut actions = row![action_button("Copy SNBT", Btn::Standard, msg(EditorMsg::CopySelected))].spacing(6);
+            match r.path.last() {
+                Some(omt_nbt::PathSeg::Key(_)) => {
                     panel = panel.push(text("Rename key").size(12));
                     panel = panel.push(
-                        text_input("new name", &tab.name_input)
-                            .on_input({ let w = wrap.clone(); move |t| w(EditorMsg::NameInput(t)) })
-                            .on_submit(msg(EditorMsg::CommitRename))
-                            .size(13)
-                            .style(style::input()),
+                        row![
+                            text_input("new name", &tab.name_input)
+                                .on_input({ let w = wrap.clone(); move |t| w(EditorMsg::NameInput(t)) })
+                                .on_submit(msg(EditorMsg::CommitRename))
+                                .size(13)
+                                .style(style::input()),
+                            action_button("Rename", Btn::Standard, msg(EditorMsg::CommitRename)),
+                        ].spacing(6)
                     );
-                    panel =
-                        panel.push(action_button("Rename", Btn::Primary, msg(EditorMsg::CommitRename)));
                 }
-                panel = panel.push(
-                    row![
-                        action_button("Copy SNBT", Btn::Standard, msg(EditorMsg::CopySelected)),
-                        move_button("▲", EditorMsg::MoveUp, !r.path.is_root(), &msg),
-                        move_button("▼", EditorMsg::MoveDown, !r.path.is_root(), &msg),
-                        action_button("Delete", Btn::Danger, msg(EditorMsg::DeleteSelected)),
-                    ]
-                    .spacing(6),
-                );
+                Some(omt_nbt::PathSeg::Index(index)) => {
+                    let len = r.path.parent().resolve(tab.doc.root()).and_then(|tag| tag.as_list()).map_or(0, <[_]>::len);
+                    actions = actions
+                        .push(move_button("▲", EditorMsg::MoveUp, *index > 0, &msg))
+                        .push(move_button("▼", EditorMsg::MoveDown, *index + 1 < len, &msg));
+                }
+                None => {}
             }
+            if !r.path.is_root() {
+                actions = actions.push(action_button("Delete", Btn::Danger, msg(EditorMsg::DeleteSelected)));
+            }
+            panel = panel.push(actions.wrap().vertical_spacing(6));
 
             // Add-child controls when a container is selected.
             if r.is_container {
-                let is_compound = matches!(tab.doc.root().resolve_path(&r.path), Some(omt_nbt::Tag::Compound(_)));
+                let is_compound = r.kind == omt_nbt::TagId::Compound;
                 panel = panel.push(iced::widget::rule::horizontal(1.0));
                 panel = panel.push(text("Add tag").size(12));
                 if is_compound {
@@ -316,7 +323,7 @@ fn selection_panel<'a, M: Clone + 'a>(tab: &'a EditorTab, wrap: Wrap<'a, M>) -> 
             action_button("Import into selected compound", Btn::Standard, msg(EditorMsg::ApplyImport)),
             action_button("Paste from clipboard", Btn::Standard, msg(EditorMsg::RequestPaste)),
         ]
-        .spacing(6),
+        .spacing(6).wrap().vertical_spacing(6),
     );
     panel.into()
 }
@@ -340,15 +347,4 @@ fn move_button<M: Clone>(
         false => b,
     }
     .padding([5, 8])
-}
-
-// Local trait-let so the panel can inspect the selected container type.
-trait ResolvePath {
-    fn resolve_path(&self, path: &omt_nbt::TagPath) -> Option<&omt_nbt::Tag>;
-}
-
-impl ResolvePath for omt_nbt::Tag {
-    fn resolve_path(&self, path: &omt_nbt::TagPath) -> Option<&omt_nbt::Tag> {
-        path.resolve(self)
-    }
 }

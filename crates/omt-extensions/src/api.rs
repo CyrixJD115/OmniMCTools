@@ -188,7 +188,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             "bedrock_level" => NbtFormat::BedrockLevelDat,
             other => return Err(mlua::Error::runtime(format!("unknown NBT format {other:?}"))),
         };
-        let doc = NbtDocument { path: PathBuf::from(&path), format, nbt: omt_nbt::Nbt { name, tag: t }, bedrock_storage_version: 10, list_hints: Default::default() };
+        let doc = NbtDocument { path: PathBuf::from(&path), format, nbt: omt_nbt::Nbt { name, tag: t }, bedrock_storage_version: 10, padding: Vec::new(), list_hints: Default::default() };
         doc.save().map_err(mlua::Error::external)?;
         Ok(true)
     })?)?;

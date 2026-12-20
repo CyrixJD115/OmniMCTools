@@ -116,6 +116,21 @@ impl Host {
 
     // --- world ------------------------------------------------------------
 
+    /// Count non-air blocks by ID across an inclusive box. Both endpoints
+    /// are [x, y, z]. Unloaded terrain contributes no blocks.
+    pub fn block_counts(
+        &self,
+        dim: u8,
+        a: [i32; 3],
+        b: [i32; 3],
+    ) -> Result<std::collections::BTreeMap<String, u64>, String> {
+        match self.request(&HostRequest::BlockCounts { dim, a, b }) {
+            HostResponse::BlockCounts { value } => Ok(value),
+            HostResponse::Err { message } => Err(message),
+            other => Err(format!("unexpected host reply: {other:?}")),
+        }
+    }
+
     /// Containers (chests, barrels, shulkers, hoppers…) in a block box.
     pub fn containers(&self, dim: u8, x0: i32, z0: i32, x1: i32, z1: i32) -> Result<Vec<Container>, String> {
         match self.request(&HostRequest::Containers { rect: Rect { dim, x0, z0, x1, z1 } }) {

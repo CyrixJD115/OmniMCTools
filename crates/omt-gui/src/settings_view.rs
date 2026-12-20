@@ -9,6 +9,7 @@ use crate::style::{self, Btn};
 #[derive(Debug, Clone)]
 pub enum SettingsMsg {
     Scale(f32),
+    Frameless(bool),
     WorkingDir(String),
     PickWorkingDir,
     WorkingDirPicked(Option<std::path::PathBuf>),
@@ -21,6 +22,7 @@ pub enum SettingsMsg {
     ConfirmPrune(bool),
     SkipPartial(bool),
     DebugLog(bool),
+    Discord(String),
     /// Master switch: no extension loads or runs when off.
     Extensions(bool),
     MapQuality(crate::mapdata::MapQuality),
@@ -52,7 +54,7 @@ fn item<'a>(title: &'a str, desc: &'a str, control: Element<'a, SettingsMsg>) ->
     .into()
 }
 
-pub fn view<'a>(s: &'a Settings, dirty: bool, appearance: Element<'a, crate::Message>) -> Element<'a, crate::Message> {
+pub fn view<'a>(s: &'a Settings, dirty: bool, appearance: Element<'a, crate::Message>, recoveries: &'a [std::path::PathBuf]) -> Element<'a, crate::Message> {
     let wd = s.working_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
     let folders = s.world_folders.iter().enumerate().fold(column![].spacing(4), |c, (i, f)| {
         c.push(
@@ -65,6 +67,7 @@ pub fn view<'a>(s: &'a Settings, dirty: bool, appearance: Element<'a, crate::Mes
     });
     let general = column![
         text("General").size(18),
+        item("Themed title bar", "Use in-app window controls. Drag the page title to move the window. Save to apply.", toggler(s.frameless).on_toggle(SettingsMsg::Frameless).into()),
         item("Scale Factor", "Change the scale of the app, up to 200%.", row![
             slider(0.75..=2.0, s.scale_factor, SettingsMsg::Scale).step(0.05_f32).width(200),
             text(format!("{:.0}%", s.scale_factor * 100.0)).size(12).width(48),
@@ -88,6 +91,8 @@ pub fn view<'a>(s: &'a Settings, dirty: bool, appearance: Element<'a, crate::Mes
         item("Friendly Names", "Show readable labels and descriptions next to raw NBT keys in the editor.", toggler(s.friendly_names).on_toggle(SettingsMsg::Friendly).into()),
         item("Extensions", "Lua extensions: extra tool tabs, NBT-editor actions and row notes. Off = none load or run (manage them on the Extensions page).", toggler(s.extensions).on_toggle(SettingsMsg::Extensions).into()),
         item("Copy Worlds", "Worlds are always opened as a copy; nothing touches the original until you Save (Bedrock LevelDB compaction makes direct editing unsafe).", text("Always").size(12).color(style::muted()).into()),
+        item("Discord Rich Presence", "Share the tool name with Discord Desktop. Enter your Discord application ID to enable, or clear the field to turn it off.",
+             text_input("Off · application ID", &s.discord_application_id).on_input(SettingsMsg::Discord).width(240).into()),
         item("Debug Log", "Write a diagnostic log next to the settings file.", toggler(s.debug_log).on_toggle(SettingsMsg::DebugLog).into()),
     ]
     .spacing(8);
@@ -169,11 +174,24 @@ pub fn view<'a>(s: &'a Settings, dirty: bool, appearance: Element<'a, crate::Mes
     ]
     .spacing(10)
     .align_y(iced::Alignment::Center);
+    let mut recovery = column![].spacing(6);
+    if !recoveries.is_empty() {
+        recovery = recovery.push(text("Interrupted workspaces").size(18))
+            .push(text("Open a copy to inspect changes written to disk. Use Save As to export a new world. The original stays untouched.").size(12));
+        for root in recoveries {
+            recovery = recovery.push(row![
+                text(root.display().to_string()).size(12).width(Length::Fill),
+                button(text("Open copy").size(12))
+                    .on_press(crate::Message::OpenWorld(crate::session::App::NbtEditor, root.clone()))
+                    .style(style::button_style(Btn::Standard)),
+            ].spacing(8).align_y(iced::Alignment::Center));
+        }
+    }
     let sections: Element<'a, SettingsMsg> = column![general, viewer, maps, converter, about].spacing(22).into();
     let bar: Element<'a, SettingsMsg> = container(bar).padding([12, 20]).into();
     column![
         bar.map(crate::Message::Settings),
-        scrollable(column![appearance, sections.map(crate::Message::Settings)].spacing(22).padding([0, 20]).max_width(980)).height(Length::Fill),
+        scrollable(column![recovery, appearance, sections.map(crate::Message::Settings)].spacing(22).padding([0, 20]).max_width(980)).height(Length::Fill),
     ]
     .into()
 }
@@ -196,9 +214,11 @@ pub fn apply(s: &mut Settings, msg: &SettingsMsg) -> bool {
         }
         SettingsMsg::AutoDetect(v) => s.auto_detect_folders = *v,
         SettingsMsg::Friendly(v) => s.friendly_names = *v,
+        SettingsMsg::Frameless(v) => s.frameless = *v,
         SettingsMsg::NetherSlicer(v) => s.nether_slicer = *v,
         SettingsMsg::ConfirmPrune(v) => s.confirm_prune = *v,
         SettingsMsg::SkipPartial(v) => s.skip_partial_chunks = *v,
+        SettingsMsg::Discord(v) => s.discord_application_id = v.trim().to_owned(),
         SettingsMsg::DebugLog(v) => s.debug_log = *v,
         SettingsMsg::Extensions(v) => s.extensions = *v,
         SettingsMsg::MapQuality(v) => s.map_quality = *v,

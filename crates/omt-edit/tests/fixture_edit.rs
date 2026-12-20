@@ -33,6 +33,29 @@ fn check(world: EditWorld, store: &dyn WorldStore, snapshot: &dyn Fn() -> Vec<u8
     let (cx, cz) = first_chunk(store);
     let sel = Sel::new([cx * 16 + 2, 100, cz * 16 + 3], [cx * 16 + 9, 104, cz * 16 + 12]);
     let before = snapshot();
+    // Build curved walls across the full vertical selection, then swap
+    // history in each direction and check the stored bytes each time.
+    let shape = omt_edit::Shape::Tube;
+    let op = Op::Build { bounds: sel, shape, to: Block::named("emerald_block"), only_air: false };
+    let (report, undo) = omt_edit::apply(&world, 0, sel, &op, &never).unwrap();
+    let built = snapshot();
+    assert_ne!(report.changed, 0);
+    let (vol, _) = omt_edit::read(&world, 0, sel, &never).unwrap();
+    let [sx, sy, sz] = vol.size;
+    for y in 0..sy {
+        for z in 0..sz {
+            for x in 0..sx {
+                let hit = shape.contains(sel, sel.min[0] + x, sel.min[1] + y, sel.min[2] + z);
+                assert_eq!(vol.at(x, y, z).unwrap().state.name == "minecraft:emerald_block", hit);
+            }
+        }
+    }
+    let redo = omt_edit::swap(&world, &undo).unwrap();
+    assert!(before == snapshot());
+    let undo = omt_edit::swap(&world, &redo).unwrap();
+    assert!(built == snapshot());
+    omt_edit::undo(&world, &undo).unwrap();
+    assert!(before == snapshot());
     let op = Op::Fill { to: Block::named("minecraft:gold_block"), only_air: false };
     let (report, undo) = omt_edit::apply(&world, 0, sel, &op, &never).unwrap();
     assert_eq!(report.changed, sel.volume(), "every block in the box changed (none was gold)");

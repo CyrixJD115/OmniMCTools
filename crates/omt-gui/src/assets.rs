@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
+use chrono::Timelike;
 use iced::widget::image::{FilterMethod, Handle};
 use iced::widget::image;
 use iced::{Color, Element, Length};
@@ -31,6 +32,29 @@ fn cached<K: std::hash::Hash + Eq + Clone>(cell: &'static Cache<K>, key: K, make
     let h = handle(make());
     if let Ok(mut m) = map.lock() {
         m.insert(key, h.clone());
+    }
+    h
+}
+
+/// Drop the previous texture generation when the game pack or add-on
+/// stack changes. Existing views keep owning their image handles.
+type TextureCache<K> = OnceLock<Mutex<(u64, HashMap<K, Handle>)>>;
+
+fn textured<K: std::hash::Hash + Eq>(cell: &'static TextureCache<K>, key: K, make: impl FnOnce() -> Image) -> Handle {
+    let generation = crate::textures::generation();
+    let map = cell.get_or_init(|| Mutex::new((generation, HashMap::new())));
+    if let Ok(mut entries) = map.lock() {
+        if entries.0 != generation {
+            entries.1.clear();
+            entries.0 = generation;
+        }
+        if let Some(h) = entries.1.get(&key) {
+            return h.clone();
+        }
+    }
+    let h = handle(make());
+    if let Ok(mut entries) = map.lock() && entries.0 == generation {
+        entries.1.insert(key, h.clone());
     }
     h
 }
@@ -71,11 +95,15 @@ pub fn glyph<'a, M: 'a>(g: Glyph, color: Color, size: f32) -> Element<'a, M> {
 
 /// The OmniMCTools wordmark, `height` px tall.
 pub fn wordmark<'a, M: 'a>(height: f32) -> Element<'a, M> {
-    static C: Cache<u8> = OnceLock::new();
-    let h = cached(&C, 0, || omt_art::wordmark(1));
-    // Unscaled wordmark is 9 px tall (7 + outline + shadow).
-    let w = omt_art::wordmark(1).w as f32 * height / 10.0;
-    pixel(h, w, height)
+    static C: Cache<[u8; 4]> = OnceLock::new();
+    let accent = rgba(crate::style::accent());
+    let h = cached(&C, accent, || {
+        let hi = omt_art::mix(accent, omt_art::hex(0xffffff), 0.40);
+        omt_art::wordmark_with(1, hi, omt_art::shade(accent, 0.85))
+    });
+    // Both words have a two-pixel outline and one shadow column.
+    let w = (omt_art::text_width("OMNI") + omt_art::text_width("MCTOOLS") + 6) as f32;
+    pixel(h, w * height / 10.0, height)
 }
 
 /// Pixel-font heading (scale 1 font = 7 px tall).
@@ -92,17 +120,17 @@ pub fn heading<'a, M: 'a>(text: &str, color: Color, scale: u32) -> Element<'a, M
 /// A large isometric block (tool cards) — real textures when a pack is
 /// active.
 pub fn block<'a, M: 'a>(m: Material, size: f32) -> Element<'a, M> {
-    static C: Cache<(Material, u64)> = OnceLock::new();
+    static C: TextureCache<Material> = OnceLock::new();
     let make = || match crate::textures::material_faces(m) {
         Some(f) => omt_art::iso_block(&f, 32),
         None => omt_art::tool_block(m, 64),
     };
-    pixel(cached(&C, (m, crate::textures::generation()), make), size, size)
+    pixel(textured(&C, m, make), size, size)
 }
 
 /// A block's top texture (active pack) or its map color, as an icon.
 pub fn block_icon<'a, M: 'a>(name: &str, size: f32) -> Element<'a, M> {
-    static C: Cache<(String, u64)> = OnceLock::new();
+    static C: TextureCache<String> = OnceLock::new();
     let make = || {
         if let Some(pack) = crate::textures::current()
             && let Some(img) = pack.face(name, omt_texpack::Face::Up, true).or_else(|| pack.face(name, omt_texpack::Face::Side, false))
@@ -117,13 +145,13 @@ pub fn block_icon<'a, M: 'a>(name: &str, size: f32) -> Element<'a, M> {
         }
         img
     };
-    pixel(cached(&C, (name.to_string(), crate::textures::generation()), make), size, size)
+    pixel(textured(&C, name.to_string(), make), size, size)
 }
 
 /// An item's inventory icon: its item texture from the active pack, else
 /// the block's face (block items), else a colored tile with its initial.
 pub fn item_icon<'a, M: 'a>(name: &str, size: f32) -> Element<'a, M> {
-    static C: Cache<(String, u64)> = OnceLock::new();
+    static C: TextureCache<String> = OnceLock::new();
     let make = || {
         if let Some(pack) = crate::textures::current() {
             if let Some(img) = pack.item(name) {
@@ -148,7 +176,7 @@ pub fn item_icon<'a, M: 'a>(name: &str, size: f32) -> Element<'a, M> {
         img.draw(&glyph, (16 - glyph.w as i32) / 2, (16 - glyph.h as i32) / 2);
         img
     };
-    pixel(cached(&C, (name.to_string(), crate::textures::generation()), make), size, size)
+    pixel(textured(&C, name.to_string(), make), size, size)
 }
 
 fn scene_art(scene: Scene, seed: u64, w: u32, h: u32, cell: u32) -> Image {
@@ -157,25 +185,36 @@ fn scene_art(scene: Scene, seed: u64, w: u32, h: u32, cell: u32) -> Image {
 
 /// Hero banner of a scene (fills the width, cropped to `height`).
 pub fn banner<'a, M: 'a>(scene: Scene, height: f32) -> Element<'a, M> {
-    static C: Cache<(Scene, u64)> = OnceLock::new();
-    let h = cached(&C, (scene, crate::textures::generation()), || scene_art(scene, 7, 640, 160, 8));
+    static C: TextureCache<Scene> = OnceLock::new();
+    let h = textured(&C, scene, || scene_art(scene, 7, 640, 160, 8));
     image(h).filter_method(FilterMethod::Nearest).content_fit(iced::ContentFit::Cover).width(Length::Fill).height(Length::Fixed(height)).into()
 }
 
 /// A stable thumbnail for a world without an icon.
 pub fn world_thumb(name: &str, bedrock: bool) -> Handle {
-    static C: Cache<(String, bool, u64)> = OnceLock::new();
+    static C: TextureCache<(String, bool)> = OnceLock::new();
     let (scene, seed) = omt_art::scene_for(name, bedrock);
-    cached(&C, (name.to_string(), bedrock, crate::textures::generation()), || scene_art(scene, seed, 160, 90, 5))
+    textured(&C, (name.to_string(), bedrock), || scene_art(scene, seed, 160, 90, 5))
 }
 
-/// Scene for the Home hero: the theme's own, or the time of day.
+/// Inactive presets use compact, pack-independent previews so opening
+/// Settings never generates fifteen full-resolution banners.
+pub fn preview<'a, M: 'a>(scene: Scene) -> Element<'a, M> {
+    static C: Cache<Scene> = OnceLock::new();
+    let h = cached(&C, scene, || omt_art::landscape(scene, 7, 192, 64, 3));
+    image(h).filter_method(FilterMethod::Nearest).content_fit(iced::ContentFit::Cover).width(Length::Fill).height(52).into()
+}
+
 pub fn hero_scene() -> Scene {
-    if let Some(s) = crate::style::theme_kind().scene() {
-        return s;
-    }
-    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
-    let hour = (secs + utc_offset_secs()).div_euclid(3600).rem_euclid(24);
+    crate::style::theme_kind().scene().unwrap_or_else(local_scene)
+}
+
+pub fn local_scene() -> Scene {
+    // Respect the platform zone, including DST and non-hour offsets.
+    clock_scene(chrono::Local::now().hour())
+}
+
+fn clock_scene(hour: u32) -> Scene {
     match hour {
         6..=16 => Scene::Day,
         17..=19 => Scene::Sunset,
@@ -183,48 +222,54 @@ pub fn hero_scene() -> Scene {
     }
 }
 
-/// Standard-time UTC offset from the system zone (Unix: the POSIX TZ
-/// footer of `/etc/localtime`, e.g. `CET-1CEST,…` → +3600; DST ignored).
-/// 0 when unknown.
-fn utc_offset_secs() -> i64 {
-    let tz = std::env::var("TZ").ok().filter(|s| !s.starts_with(':') && !s.contains('/')).or_else(|| {
-        let bytes = std::fs::read("/etc/localtime").ok()?;
-        let text = String::from_utf8_lossy(&bytes);
-        text.trim_end_matches('\n').rsplit('\n').next().map(str::to_string)
-    });
-    tz.as_deref().and_then(posix_std_offset).unwrap_or(0)
-}
-
-/// Offset east of UTC of a POSIX TZ string's standard time.
-fn posix_std_offset(tz: &str) -> Option<i64> {
-    let s = tz.trim();
-    // Skip the zone name: letters, or a <quoted> name.
-    let rest = if let Some(r) = s.strip_prefix('<') { r.split_once('>')?.1 } else { s.trim_start_matches(|c: char| c.is_ascii_alphabetic()) };
-    let end = rest.find(|c: char| !(c.is_ascii_digit() || c == ':' || c == '+' || c == '-')).unwrap_or(rest.len());
-    let off = &rest[..end];
-    if off.is_empty() {
-        return None;
-    }
-    let (sign, num) = match off.as_bytes()[0] {
-        b'-' => (1, &off[1..]),
-        b'+' => (-1, &off[1..]),
-        _ => (-1, off),
+/// 16-pixel type marks for the tag tree. A raised tab on arrays separates
+/// them from scalars even without color. Container marks use shell glyphs.
+pub fn tag_icon<'a, M: 'a>(kind: omt_nbt::TagId) -> Element<'a, M> {
+    use omt_nbt::TagId::*;
+    let t = crate::style::t();
+    let (letter, color) = match kind {
+        Compound => return glyph(Glyph::Cube, t.accent, 16.0),
+        List => return glyph(Glyph::List, t.info, 16.0),
+        Byte | ByteArray => ("B", t.info),
+        Short => ("S", t.info),
+        Int | IntArray => ("I", t.accent),
+        Long | LongArray => ("L", t.accent),
+        Float => ("F", t.warn),
+        Double => ("D", t.warn),
+        String => ("T", t.fg),
     };
-    let mut parts = num.split(':').map(|p| p.parse::<i64>().unwrap_or(0));
-    let h = parts.next()?;
-    let m = parts.next().unwrap_or(0);
-    // POSIX offsets are west-positive.
-    Some(sign * (h * 3600 + m * 60))
+    static C: Cache<(omt_nbt::TagId, [u8; 4])> = OnceLock::new();
+    let color = rgba(color);
+    let h = cached(&C, (kind, color), || {
+        let array = matches!(kind, ByteArray | IntArray | LongArray);
+        let mut tile = Image::new(16, 16);
+        let ink = if Color::from_rgb8(color[0], color[1], color[2]).relative_luminance() < 0.18 {
+            omt_art::hex(0xffffff)
+        } else {
+            omt_art::hex(0x11151b)
+        };
+        if array {
+            tile.fill_rect(4, 0, 12, 12, color);
+            tile.fill_rect(2, 2, 12, 12, ink);
+        }
+        let x = if array { 0 } else { 2 };
+        let y = if array { 4 } else { 2 };
+        tile.fill_rect(x, y, 12, 12, color);
+        tile.draw(&omt_art::pixel_text(letter, 1, ink), x + 4, y + 2);
+        tile
+    });
+    pixel(h, 16.0, 16.0)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
-    fn posix_offsets() {
-        assert_eq!(super::posix_std_offset("EST5EDT,M3.2.0,M11.1.0"), Some(-5 * 3600));
-        assert_eq!(super::posix_std_offset("CET-1CEST,M3.5.0,M10.5.0/3"), Some(3600));
-        assert_eq!(super::posix_std_offset("<+0530>-5:30"), Some(5 * 3600 + 1800));
-        assert_eq!(super::posix_std_offset("UTC0"), Some(0));
-        assert_eq!(super::posix_std_offset("UTC"), None);
+    fn time_presets() {
+        for (hour, scene) in [(5, Scene::Night), (6, Scene::Day), (16, Scene::Day),
+            (17, Scene::Sunset), (19, Scene::Sunset), (20, Scene::Night)] {
+            assert_eq!(clock_scene(hour), scene);
+        }
     }
 }

@@ -12,6 +12,7 @@
 use omt_nbt::{BedrockLevelDat, ByteOrder, Container, Nbt, Tag};
 
 use crate::error::{ConvertError, Result};
+use crate::{ConversionReport, LossKind};
 
 fn b(v: bool) -> Tag {
     Tag::Byte(v as i8)
@@ -99,42 +100,71 @@ fn set(c: &mut [(String, Tag)], key: &str, v: Tag) {
     }
 }
 
-/// Bedrock rule key for a Java rule name: `minecraft:keep_inventory`
-/// (26.3) or `keepInventory` (legacy) → `keepinventory`.
+/// One table for both directions. Java names and tag widths were
+/// checked against 26.3 game_rules.dat.
+const RULES: &[(&str, &str)] = &[
+    ("keepinventory", "minecraft:keep_inventory"),
+    ("dodaylightcycle", "minecraft:advance_time"),
+    ("doweathercycle", "minecraft:advance_weather"),
+    ("mobgriefing", "minecraft:mob_griefing"),
+    ("domobspawning", "minecraft:spawn_mobs"),
+    ("dofiretick", "minecraft:fire_spread_radius_around_player"),
+    ("falldamage", "minecraft:fall_damage"),
+    ("firedamage", "minecraft:fire_damage"),
+    ("drowningdamage", "minecraft:drowning_damage"),
+    ("freezedamage", "minecraft:freeze_damage"),
+    ("naturalregeneration", "minecraft:natural_health_regeneration"),
+    ("showdeathmessages", "minecraft:show_death_messages"),
+    ("doimmediaterespawn", "minecraft:immediate_respawn"),
+    ("tntexplodes", "minecraft:tnt_explodes"),
+    ("randomtickspeed", "minecraft:random_tick_speed"),
+    ("spawnradius", "minecraft:respawn_radius"),
+    ("sendcommandfeedback", "minecraft:send_command_feedback"),
+    ("commandblockoutput", "minecraft:command_block_output"),
+    ("dotiledrops", "minecraft:block_drops"),
+    ("doentitydrops", "minecraft:entity_drops"),
+    ("domobloot", "minecraft:mob_drops"),
+    ("dolimitedcrafting", "minecraft:limited_crafting"),
+    ("playerssleepingpercentage", "minecraft:players_sleeping_percentage"),
+    ("doinsomnia", "minecraft:spawn_phantoms"),
+    ("pvp", "minecraft:pvp"),
+    ("commandblocksenabled", "minecraft:command_blocks_work"),
+    ("projectilescanbreakblocks", "minecraft:projectiles_can_break_blocks"),
+    ("tntexplosiondropdecay", "minecraft:tnt_explosion_drop_decay"),
+    ("maxcommandchainlength", "minecraft:max_command_sequence_length"),
+];
+
+/// Accept either current namespaced rules or legacy camelCase names.
 pub fn bedrock_rule_key(java: &str) -> String {
-    java.trim_start_matches("minecraft:").replace('_', "").to_lowercase()
+    let bare = java.strip_prefix("minecraft:").unwrap_or(java);
+    RULES.iter()
+        .find(|(_, j)| j.strip_prefix("minecraft:") == Some(bare))
+        .map_or_else(|| bare.replace('_', "").to_ascii_lowercase(), |(b, _)| b.to_string())
 }
 
-/// Java 26.3 rule key for a Bedrock rule, when the names line up.
-fn java_rule_aliases(bedrock: &str) -> Option<&'static str> {
-    Some(match bedrock {
-        "keepinventory" => "minecraft:keep_inventory",
-        "dodaylightcycle" => "minecraft:advance_time",
-        "doweathercycle" => "minecraft:advance_weather",
-        "mobgriefing" => "minecraft:mob_griefing",
-        "domobspawning" => "minecraft:spawn_mobs",
-        "dofiretick" => "minecraft:fire_spread_radius_around_player",
-        "falldamage" => "minecraft:fall_damage",
-        "firedamage" => "minecraft:fire_damage",
-        "drowningdamage" => "minecraft:drowning_damage",
-        "freezedamage" => "minecraft:freeze_damage",
-        "naturalregeneration" => "minecraft:natural_health_regeneration",
-        "showdeathmessages" => "minecraft:show_death_messages",
-        "doimmediaterespawn" => "minecraft:immediate_respawn",
-        "tntexplodes" => "minecraft:tnt_explodes",
-        "randomtickspeed" => "minecraft:random_tick_speed",
-        "spawnradius" => "minecraft:respawn_radius",
-        "sendcommandfeedback" => "minecraft:send_command_feedback",
-        "commandblockoutput" => "minecraft:command_block_output",
-        "dotiledrops" => "minecraft:block_drops",
-        "doentitydrops" => "minecraft:entity_drops",
-        "domobloot" => "minecraft:mob_drops",
-        "dolimitedcrafting" => "minecraft:limited_crafting",
-        "playerssleepingpercentage" => "minecraft:players_sleeping_percentage",
-        "doinsomnia" => "minecraft:spawn_phantoms",
-        "pvp" => "minecraft:pvp",
-        _ => return None,
-    })
+fn rule_to_bedrock(name: &str, value: &Tag, target: &Tag, report: &mut ConversionReport) -> Option<Tag> {
+    if name.ends_with("fire_spread_radius_around_player") {
+        let radius = value.as_i64()?;
+        if !matches!(radius, 0 | 128) {
+            report.record(LossKind::ValueCoerced, name, "Bedrock stores fire spread as on/off");
+        }
+        return Some(b(radius != 0));
+    }
+    match (target, value) {
+        (Tag::Byte(_), Tag::Byte(v @ (0 | 1))) => Some(Tag::Byte(*v)),
+        (Tag::Byte(_), Tag::String(v)) => v.parse::<bool>().ok().map(b),
+        (Tag::Int(_), Tag::Int(v)) => Some(Tag::Int(*v)),
+        (Tag::Int(_), Tag::String(v)) => v.parse::<i32>().ok().map(Tag::Int),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Weather {
+    pub raining: bool,
+    pub thundering: bool,
+    pub rain_time: i32,
+    pub thunder_time: i32,
 }
 
 /// Everything read out of a Java world's settings files.
@@ -149,20 +179,39 @@ pub struct JavaSettings {
     pub spawn: Option<(i32, i32, i32)>,
     pub time: Option<i64>,
     pub day_time: Option<i64>,
+    pub weather: Option<Weather>,
     /// (rule name as stored, value) — typed (26.3) or textual (legacy).
     pub rules: Vec<(String, Tag)>,
 }
 
-fn read_gz(path: &std::path::Path) -> Option<Nbt> {
-    let bytes = std::fs::read(path).ok()?;
-    let (payload, _) = Container::decode(&bytes).ok()?;
-    omt_nbt::read(&payload, ByteOrder::Big).ok()
+fn read_gz(path: &std::path::Path) -> Result<Nbt> {
+    let error = |msg| ConvertError::Store(format!("{}: {msg}", path.display()));
+    let bytes = omt_nbt::document::read_bounded(path).map_err(|e| error(e.to_string()))?;
+    let (payload, _) = Container::decode(&bytes).map_err(|e| error(e.to_string()))?;
+    omt_nbt::read(&payload, ByteOrder::Big).map_err(|e| error(e.to_string()))
 }
 
-/// Read a Java world's settings across both layout eras.
+/// Best-effort display helper. Conversions use the checked reader below.
 pub fn read_java_settings(root: &std::path::Path) -> JavaSettings {
+    try_read_java_settings(root).unwrap_or_default()
+}
+
+/// Read both settings layouts, surfacing a malformed sidecar before any
+/// destination files are written.
+pub fn try_read_java_settings(root: &std::path::Path) -> Result<JavaSettings> {
+    let sidecar = |key: &str| -> Result<Option<Tag>> {
+        let path = root.join("data/minecraft").join(format!("{key}.dat"));
+        if !path.try_exists().map_err(|e| ConvertError::Store(e.to_string()))? {
+            return Ok(None);
+        }
+        let mut nbt = read_gz(&path)?;
+        match nbt.tag.remove("data") {
+            Some(data @ Tag::Compound(_)) => Ok(Some(data)),
+            _ => Err(ConvertError::Store(format!("{}: expected data compound", path.display()))),
+        }
+    };
     let mut s = JavaSettings::default();
-    let Some(level) = read_gz(&root.join("level.dat")) else { return s };
+    let level = read_gz(&root.join("level.dat"))?;
     let data = level.tag.get("Data").unwrap_or(&level.tag);
     let int = |t: Option<&Tag>| t.and_then(|t| t.as_i64());
     s.name = data.get("LevelName").and_then(|t| t.as_str()).map(str::to_owned);
@@ -173,8 +222,8 @@ pub fn read_java_settings(root: &std::path::Path) -> JavaSettings {
     };
     s.hardcore = int(data.get("difficulty_settings").and_then(|d| d.get("hardcore")).or(data.get("hardcore"))).map(|v| v != 0);
     s.cheats = int(data.get("allowCommands")).map(|v| v != 0);
-    s.seed = read_gz(&root.join("data/minecraft/world_gen_settings.dat"))
-        .and_then(|n| int(n.tag.get("data").and_then(|d| d.get("seed"))))
+    s.seed = sidecar("world_gen_settings")?
+        .and_then(|n| int(n.get("seed")))
         .or_else(|| int(data.get("WorldGenSettings").and_then(|w| w.get("seed"))))
         .or_else(|| int(data.get("RandomSeed")));
     s.spawn = match data.get("spawn").and_then(|sp| sp.get("pos")) {
@@ -185,17 +234,33 @@ pub fn read_java_settings(root: &std::path::Path) -> JavaSettings {
         },
     };
     s.time = int(data.get("Time"));
-    s.day_time = int(data.get("DayTime"));
-    if let Some(rules) = read_gz(&root.join("data/minecraft/game_rules.dat")).and_then(|n| n.tag.get("data").and_then(|d| d.as_compound()).map(<[_]>::to_vec)) {
+    s.day_time = sidecar("world_clocks")?
+        .and_then(|clocks| int(clocks.get("minecraft:overworld")?.get("total_ticks")))
+        .or_else(|| int(data.get("DayTime")));
+    let weather = sidecar("weather")?;
+    if weather.is_some() || data.get("raining").is_some() {
+        let field = |modern, classic| int(weather.as_ref().and_then(|w| w.get(modern)).or_else(|| data.get(classic)));
+        s.weather = Some(Weather {
+            raining: field("raining", "raining").unwrap_or(0) != 0,
+            thundering: field("thundering", "thundering").unwrap_or(0) != 0,
+            rain_time: field("rain_time", "rainTime").unwrap_or(0) as i32,
+            thunder_time: field("thunder_time", "thunderTime").unwrap_or(0) as i32,
+        });
+    }
+    if let Some(Tag::Compound(rules)) = sidecar("game_rules")? {
         s.rules = rules;
     } else if let Some(rules) = data.get("GameRules").and_then(|g| g.as_compound()) {
         s.rules = rules.to_vec();
     }
-    s
+    Ok(s)
 }
 
 /// Build a Bedrock `level.dat` (with header) from Java settings.
 pub fn bedrock_level_dat(java: &JavaSettings, game_mode_override: Option<i32>) -> Result<Vec<u8>> {
+    bedrock_level_with_report(java, game_mode_override, &mut ConversionReport::new())
+}
+
+pub(crate) fn bedrock_level_with_report(java: &JavaSettings, game_mode_override: Option<i32>, report: &mut ConversionReport) -> Result<Vec<u8>> {
     let mut c = bedrock_defaults();
     if let Some(n) = &java.name {
         set(&mut c, "LevelName", Tag::String(n.clone()));
@@ -229,20 +294,24 @@ pub fn bedrock_level_dat(java: &JavaSettings, game_mode_override: Option<i32>) -
     if let Some(t) = java.day_time.or(java.time) {
         set(&mut c, "Time", Tag::Long(t));
     }
+    if let Some(w) = &java.weather {
+        set(&mut c, "rainLevel", Tag::Float(if w.raining { 1.0 } else { 0.0 }));
+        set(&mut c, "lightningLevel", Tag::Float(if w.thundering { 1.0 } else { 0.0 }));
+        set(&mut c, "rainTime", Tag::Int(w.rain_time));
+        set(&mut c, "lightningTime", Tag::Int(w.thunder_time));
+    }
     for (name, value) in &java.rules {
         let key = bedrock_rule_key(name);
+        // Never apply an arbitrary gamerule to a similarly named world field.
+        if !RULES.iter().any(|(b, _)| *b == key) {
+            report.dropped(format!("GameRules.{name}"), "no Bedrock game rule mapping");
+            continue;
+        }
         let Some(slot) = c.iter_mut().find(|(k, _)| *k == key) else { continue };
-        let v = match (&slot.1, value) {
-            (Tag::Byte(_), Tag::Byte(v)) => Tag::Byte(*v),
-            (Tag::Byte(_), Tag::String(s)) => b(s == "true"),
-            (Tag::Int(_), Tag::Int(v)) => Tag::Int(*v),
-            (Tag::Int(_), Tag::String(s)) => match s.parse() {
-                Ok(v) => Tag::Int(v),
-                Err(_) => continue,
-            },
-            _ => continue,
-        };
-        slot.1 = v;
+        match rule_to_bedrock(name, value, &slot.1, report) {
+            Some(v) => slot.1 = v,
+            None => report.dropped(format!("GameRules.{name}"), "malformed game rule value"),
+        }
     }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
     set(&mut c, "LastPlayed", Tag::Long(now));
@@ -255,15 +324,22 @@ pub fn bedrock_level_dat(java: &JavaSettings, game_mode_override: Option<i32>) -
 
 /// Write a Java `level.dat` (+ 26.3 `game_rules.dat`) from a Bedrock one.
 pub fn write_java_level(root: &std::path::Path, bedrock: &Tag, data_version: u32, game_mode_override: Option<i32>) -> Result<()> {
+    write_java_level_with_report(root, bedrock, data_version, game_mode_override, &mut ConversionReport::new())
+}
+
+pub(crate) fn write_java_level_with_report(root: &std::path::Path, bedrock: &Tag, data_version: u32, game_mode_override: Option<i32>, report: &mut ConversionReport) -> Result<()> {
     let int = |k: &str| bedrock.get(k).and_then(|t| t.as_i64());
     let name = bedrock.get("LevelName").and_then(|t| t.as_str()).unwrap_or("Converted World").to_string();
     let gm = game_mode_override.map(i64::from).or(int("GameType")).unwrap_or(0);
     let gm = if gm == 6 { 3 } else { gm.clamp(0, 3) } as i32;
     let diff = int("Difficulty").unwrap_or(2).clamp(0, 3) as usize;
     let hard = int("IsHardcore").unwrap_or(0) != 0;
-    let cheats = int("commandsEnabled").unwrap_or(0) != 0;
+    let cheats = int("commandsEnabled").or_else(|| int("cheatsEnabled")).unwrap_or(0) != 0;
     let (sx, sy, sz) = (int("SpawnX").unwrap_or(0) as i32, int("SpawnY").unwrap_or(64) as i32, int("SpawnZ").unwrap_or(0) as i32);
-    let sy = if sy == 32767 { 64 } else { sy };
+    let sy = if sy == 32767 {
+        report.record(LossKind::ValueCoerced, "SpawnY", "automatic spawn height replaced with Y 64");
+        64
+    } else { sy };
     let time = int("currentTick").unwrap_or(0);
     let day = int("Time").unwrap_or(0);
     let seed = int("RandomSeed").unwrap_or(0);
@@ -306,20 +382,83 @@ pub fn write_java_level(root: &std::path::Path, bedrock: &Tag, data_version: u32
     std::fs::create_dir_all(root).map_err(|e| io(root, e))?;
     let level = Nbt { name: String::new(), tag: Tag::Compound(vec![("Data".into(), data)]) };
     std::fs::write(root.join("level.dat"), gz(&level)?).map_err(|e| io(root, e))?;
-    // 26.3 game rules + seed files.
-    let mut rules = Vec::new();
-    if let Some(c) = bedrock.as_compound() {
-        for (k, v) in c {
-            if let (Some(jk), Tag::Byte(_) | Tag::Int(_)) = (java_rule_aliases(k), v) {
-                rules.push((jk.to_string(), v.clone()));
-            }
-        }
-    }
     let dir = root.join("data/minecraft");
     std::fs::create_dir_all(&dir).map_err(|e| io(&dir, e))?;
-    let rules_nbt = Nbt { name: String::new(), tag: Tag::Compound(vec![("data".into(), Tag::Compound(rules)), ("DataVersion".into(), Tag::Int(data_version as i32))]) };
-    std::fs::write(dir.join("game_rules.dat"), gz(&rules_nbt)?).map_err(|e| io(&dir, e))?;
-    Ok(())
+    let write = |name: &str, data| -> Result<()> {
+        let path = dir.join(format!("{name}.dat"));
+        let tag = Tag::Compound(vec![("data".into(), data), ("DataVersion".into(), Tag::Int(data_version as i32))]);
+        std::fs::write(&path, gz(&Nbt { name: String::new(), tag })?).map_err(|e| io(&path, e))
+    };
+    let mut rules = Tag::compound();
+    for (key, default) in bedrock_defaults() {
+        // All Bedrock rule names are lower case, unlike the other fields.
+        if !key.chars().all(|c| c.is_ascii_lowercase()) || matches!(key.as_str(), "experiments") {
+            continue;
+        }
+        let Some(value) = bedrock.get(&key) else { continue };
+        let Some((_, java)) = RULES.iter().find(|(b, _)| *b == key) else {
+            report.dropped(format!("GameRules.{key}"), "no Java game rule mapping");
+            continue;
+        };
+        if let Some(mut rule) = rule_to_bedrock(&key, value, &default, report) {
+            if key == "dofiretick" {
+                rule = Tag::Int(if rule.as_i64() == Some(0) { 0 } else { 128 });
+            }
+            rules.insert(*java, rule);
+        } else {
+            report.dropped(format!("GameRules.{key}"), "malformed game rule value");
+        }
+    }
+    write("game_rules", rules)?;
+    let clock = |ticks| Tag::Compound(vec![("total_ticks".into(), Tag::Long(ticks))]);
+    write("world_clocks", Tag::Compound(vec![
+        ("minecraft:overworld".into(), clock(day)),
+        ("minecraft:the_end".into(), clock(time)),
+    ]))?;
+    let active = |key| matches!(bedrock.get(key), Some(Tag::Float(n)) if *n > 0.0);
+    write("weather", Tag::Compound(vec![
+        ("rain_time".into(), Tag::Int(int("rainTime").unwrap_or(0) as i32)),
+        ("thunder_time".into(), Tag::Int(int("lightningTime").unwrap_or(0) as i32)),
+        ("raining".into(), b(active("rainLevel"))),
+        ("thundering".into(), b(active("lightningLevel"))),
+        ("clear_weather_time".into(), Tag::Int(0)),
+    ]))?;
+    if int("Generator").is_some_and(|g| g != 1) {
+        report.record(LossKind::ValueCoerced, "Generator", "new chunks will use vanilla Java noise generation");
+    }
+    write("world_gen_settings", world_gen(seed))
+}
+
+/// Java 26.3 stores the seed alongside complete dimension generator
+/// definitions. A seed-only WorldGenSettings in level.dat is insufficient.
+fn world_gen(seed: i64) -> Tag {
+    let mut dimensions = Tag::compound();
+    for (name, preset) in [("overworld", "overworld"), ("the_nether", "nether"), ("the_end", "end")] {
+        let id = format!("minecraft:{name}");
+        let setting = format!("minecraft:{preset}");
+        let mut source = Tag::compound();
+        if name == "the_end" {
+            source.insert("type", Tag::String(id.clone()));
+        } else {
+            source.insert("type", Tag::String("minecraft:multi_noise".into()));
+            source.insert("preset", Tag::String(setting.clone()));
+        }
+        let generator = Tag::Compound(vec![
+            ("type".into(), Tag::String("minecraft:noise".into())),
+            ("settings".into(), Tag::String(setting)),
+            ("biome_source".into(), source),
+        ]);
+        dimensions.insert(id.clone(), Tag::Compound(vec![
+            ("type".into(), Tag::String(id)),
+            ("generator".into(), generator),
+        ]));
+    }
+    Tag::Compound(vec![
+        ("seed".into(), Tag::Long(seed)),
+        ("bonus_chest".into(), b(false)),
+        ("generate_structures".into(), b(true)),
+        ("dimensions".into(), dimensions),
+    ])
 }
 
 #[cfg(test)]
@@ -344,6 +483,7 @@ mod tests {
             spawn: Some((10, 70, -5)),
             time: Some(5000),
             day_time: Some(1000),
+            weather: Some(Weather { raining: true, thundering: false, rain_time: 55, thunder_time: 100 }),
             rules: vec![("minecraft:keep_inventory".into(), Tag::Byte(1)), ("randomTickSpeed".into(), Tag::String("5".into()))],
         };
         let bytes = bedrock_level_dat(&js, None).unwrap();
@@ -368,6 +508,12 @@ mod tests {
         assert_eq!(back.game_type, Some(3));
         assert_eq!(back.difficulty, Some(3));
         assert_eq!(back.seed, Some(-42));
+        assert_eq!(back.day_time, Some(1000));
+        assert_eq!(back.time, Some(5000));
+        assert!(back.weather.as_ref().unwrap().raining);
+        assert_eq!(back.weather.as_ref().unwrap().rain_time, 55);
+        let generator = read_gz(&dir.join("data/minecraft/world_gen_settings.dat")).unwrap();
+        assert_eq!(generator.tag.get("data").unwrap().get("seed"), Some(&Tag::Long(-42)));
         assert_eq!(back.spawn, Some((10, 70, -5)));
         assert!(back.rules.iter().any(|(k, v)| k == "minecraft:keep_inventory" && v.as_i64() == Some(1)));
         std::fs::remove_dir_all(&dir).unwrap();
